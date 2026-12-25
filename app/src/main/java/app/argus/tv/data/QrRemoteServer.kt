@@ -41,6 +41,9 @@ class QrRemoteServer(
     private val onPlayUrl: (url: String, title: String) -> Unit = { _, _ -> },
     private val getBackupJson: () -> String = { "{}" },
     private val onRestoreBackup: (String) -> Boolean = { false },
+    private val onConfigureJellyfin: (serverUrl: String, apiKey: String, userId: String) -> Unit = { _, _, _ -> },
+    private val onLoginJellyfin: (serverUrl: String, username: String, password: String) -> Unit = { _, _, _ -> },
+    private val onClearJellyfin: () -> Unit = {},
     private val getLastCrash: () -> String = { "" },
     private val onClearCrash: () -> Unit = {},
     private val onAddAddon: (String) -> Unit,
@@ -147,6 +150,26 @@ class QrRemoteServer(
                 method == "POST" && path == "/api/backup/restore" -> {
                     val ok = onRestoreBackup(body)
                     writeResponse(out, "200 OK", "application/json", """{"ok":$ok}""")
+                }
+                method == "POST" && path == "/api/jellyfin" -> {
+                    val obj = runCatching { JSONObject(body) }.getOrNull()
+                    val sUrl = obj?.optString("serverUrl").orEmpty().trim()
+                    val key = obj?.optString("apiKey").orEmpty().trim()
+                    val uid = obj?.optString("userId").orEmpty().trim()
+                    if (sUrl.isNotBlank() && key.isNotBlank()) onConfigureJellyfin(sUrl, key, uid)
+                    writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
+                }
+                method == "POST" && path == "/api/jellyfin/login" -> {
+                    val obj = runCatching { JSONObject(body) }.getOrNull()
+                    val sUrl = obj?.optString("serverUrl").orEmpty().trim()
+                    val user = obj?.optString("username").orEmpty().trim()
+                    val pw = obj?.optString("password").orEmpty()
+                    if (sUrl.isNotBlank() && user.isNotBlank()) onLoginJellyfin(sUrl, user, pw)
+                    writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
+                }
+                method == "POST" && path == "/api/jellyfin/clear" -> {
+                    onClearJellyfin()
+                    writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
                 }
                 method == "GET" && path == "/api/crash" -> {
                     val obj = JSONObject().put("crash", getLastCrash())
@@ -431,6 +454,24 @@ class QrRemoteServer(
 
               <div class="card">
                 <details>
+                  <summary>LAN JELLYFIN / EMBY SERVER</summary>
+                  <div style="margin-top:10px;">
+                    <input id="jfUrl" placeholder="LAN server host:8096"/>
+                    <input id="jfUser" placeholder="Username (for login)"/>
+                    <input id="jfPw" type="password" placeholder="Password"/>
+                    <button onclick="send('/api/jellyfin/login',{serverUrl:v('jfUrl'),username:v('jfUser'),password:v('jfPw')},'Connecting Jellyfin...')" style="margin-bottom:8px;">Sign In to Jellyfin</button>
+                    <input id="jfKey" placeholder="Or paste API Key"/>
+                    <input id="jfUid" placeholder="User ID (optional)"/>
+                    <div class="grid3">
+                      <button class="sec" onclick="send('/api/jellyfin',{serverUrl:v('jfUrl'),apiKey:v('jfKey'),userId:v('jfUid')},'Saved Jellyfin API key')" style="grid-column:span 2;">Save Key</button>
+                      <button class="sec" onclick="send('/api/jellyfin/clear',{},'Jellyfin disconnected')">Clear</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              <div class="card">
+                <details>
                   <summary>BACKUP &amp; RESTORE (SETTINGS + WATCHLIST)</summary>
                   <div style="margin-top:10px;">
                     <button class="sec" onclick="loadBackup()" style="margin-bottom:8px;">Export Backup JSON</button>
@@ -488,7 +529,7 @@ class QrRemoteServer(
                 let lastCrashText='';
                 async function checkCrash(){try{const r=await fetch('/api/crash');const d=await r.json();if(d.crash){lastCrashText=d.crash;document.getElementById('crashCard').style.display='block';}}catch(e){}}
                 function reportCrash(){const base=['https://','github.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Auto-Report] ArgusTV Crash');const body=encodeURIComponent('```\n'+lastCrashText.slice(0,2200)+'\n```');window.open(base+'?title='+title+'&body='+body,'_blank');}
-                function reportBug(){const base=['ht'+'tps://','git'+'hub.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Feedback] ArgusTV v1.4.0');window.open(base+'?title='+title,'_blank');}
+                function reportBug(){const base=['ht'+'tps://','git'+'hub.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Feedback] ArgusTV v1.5.0');window.open(base+'?title='+title,'_blank');}
                 async function clearCrash(){await fetch('/api/crash/clear',{method:'POST'});document.getElementById('crashCard').style.display='none';}
                 checkCrash();
                 loadAddons();

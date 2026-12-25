@@ -81,6 +81,9 @@ import androidx.tv.material3.Text
 import app.argus.tv.data.AddonRepo
 import app.argus.tv.data.AppLauncherRepo
 import app.argus.tv.data.BackupStore
+import app.argus.tv.data.JellyfinRepo
+import app.argus.tv.data.LocalMediaRepo
+import app.argus.tv.data.LocalVideoItem
 import app.argus.tv.data.WeatherInfo
 import app.argus.tv.data.WeatherRepo
 import kotlinx.coroutines.runBlocking
@@ -129,6 +132,8 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
     var actionMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var sciFiMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var familyMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var jellyfinItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var localVideos by remember { mutableStateOf<List<LocalVideoItem>>(emptyList()) }
     var weatherInfo by remember { mutableStateOf<WeatherInfo?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var focusedHero by remember { mutableStateOf<MediaItem?>(null) }
@@ -343,6 +348,29 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
             },
             getBackupJson = { runBlocking { BackupStore.exportJson(context, addonRepo, historyStore) } },
             onRestoreBackup = { raw -> runBlocking { BackupStore.importJson(context, raw, addonRepo, historyStore) } },
+            onConfigureJellyfin = { sUrl, apiKey, uid ->
+                JellyfinRepo.saveConfig(context, sUrl, apiKey, uid)
+                scope.launch {
+                    jellyfinItems = JellyfinRepo.fetchLibraryItems(context)
+                    showToast("Jellyfin synced: ${jellyfinItems.size} items")
+                }
+            },
+            onLoginJellyfin = { sUrl, user, pw ->
+                scope.launch {
+                    val res = JellyfinRepo.login(context, sUrl, user, pw)
+                    if (res.isSuccess) {
+                        jellyfinItems = JellyfinRepo.fetchLibraryItems(context)
+                        showToast("Jellyfin connected: ${jellyfinItems.size} items")
+                    } else {
+                        showToast("Jellyfin login failed")
+                    }
+                }
+            },
+            onClearJellyfin = {
+                JellyfinRepo.clearConfig(context)
+                jellyfinItems = emptyList()
+                showToast("Jellyfin disconnected")
+            },
             getLastCrash = { CrashLogHelper.readLastCrash(context) },
             onClearCrash = { CrashLogHelper.clearLastCrash(context) },
             onAddAddon = { url ->
@@ -416,6 +444,8 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         launch { actionMovies = CinemetaRepo.getCatalogByGenre("movie", "Action") }
         launch { sciFiMovies = CinemetaRepo.getCatalogByGenre("movie", "Sci-Fi") }
         launch { familyMovies = CinemetaRepo.getCatalogByGenre("movie", "Animation") }
+        launch { localVideos = LocalMediaRepo.scanVideos() }
+        launch { if (JellyfinRepo.getConfig(context).isConfigured) jellyfinItems = JellyfinRepo.fetchLibraryItems(context) }
     }
 
     LaunchedEffect(weatherEnabled) {
@@ -454,23 +484,28 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
     }
 
     val openDetail: (MediaItem) -> Unit = { item ->
-        selectedItem = item
-        selectedEpisode = null
-        isLoadingMeta = true
-        scope.launch {
-            val full = CinemetaRepo.getMeta(item.type, item.id)
-            if (full != null && selectedItem?.id == item.id) {
-                selectedItem = full
-                if (full.type == "series" && full.episodes.isNotEmpty()) {
-                    val firstEp = full.episodes.first()
-                    selectedEpisode = firstEp
-                    startStreamResolution(full, firstEp.id)
+        if (item.id.startsWith("jf:")) {
+            val streamUrl = JellyfinRepo.getDirectStreamUrl(context, item.id)
+            launchPlayer(context = context, title = item.name, url = streamUrl, startMs = 0L)
+        } else {
+            selectedItem = item
+            selectedEpisode = null
+            isLoadingMeta = true
+            scope.launch {
+                val full = CinemetaRepo.getMeta(item.type, item.id)
+                if (full != null && selectedItem?.id == item.id) {
+                    selectedItem = full
+                    if (full.type == "series" && full.episodes.isNotEmpty()) {
+                        val firstEp = full.episodes.first()
+                        selectedEpisode = firstEp
+                        startStreamResolution(full, firstEp.id)
+                    }
                 }
+                isLoadingMeta = false
             }
-            isLoadingMeta = false
-        }
-        if (item.type != "series") {
-            startStreamResolution(item, item.id)
+            if (item.type != "series") {
+                startStreamResolution(item, item.id)
+            }
         }
     }
 
@@ -568,6 +603,7 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                         actionMovies = actionMovies,
                         sciFiMovies = sciFiMovies,
                         familyMovies = familyMovies,
+                        jellyfinItems = jellyfinItems,
                         activeProfile = activeProfile,
                         historyList = historyList,
                         watchlist = watchlist,
@@ -648,8 +684,11 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
 
                     ArgusTab.APPS -> AppsTabContent(
                         apps = apps,
+                        localVideos = localVideos,
                         qrUrl = qrUrl,
                         onLaunchApp = { pkg -> AppLauncherRepo.launch(context, pkg) },
+                        onPlayLocal = { v -> launchPlayer(context = context, title = v.title, url = v.fileUri, startMs = 0L) },
+                        onRefreshLocal = { scope.launch { localVideos = LocalMediaRepo.scanVideos(); showToast("Found ${localVideos.size} local videos") } },
                         onOpenPhoneQr = { showQrModal = true },
                         onOpenArgusSettings = { showArgusSettings = true },
                         onOpenAmbient = { showAmbient = true },
@@ -855,6 +894,7 @@ private fun HomeTabContent(
     actionMovies: List<MediaItem>,
     sciFiMovies: List<MediaItem>,
     familyMovies: List<MediaItem>,
+    jellyfinItems: List<MediaItem>,
     activeProfile: String,
     historyList: List<LastWatched>,
     watchlist: List<WatchlistEntry>,
@@ -879,6 +919,20 @@ private fun HomeTabContent(
                     onResume = onResume,
                     onClearAll = { onClearHistory() }
                 )
+            }
+        }
+        if (jellyfinItems.isNotEmpty()) {
+            item {
+                RailHeader(title = "Jellyfin Home Server", trailing = "${jellyfinItems.size} LAN items")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(jellyfinItems, key = { it.id }) { item ->
+                        PosterCard(
+                            item = item,
+                            onClick = { onOpenDetail(item) },
+                            modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) }
+                        )
+                    }
+                }
             }
         }
         if (watchlist.isNotEmpty()) {
@@ -1333,8 +1387,11 @@ private fun AddonsTabContent(
 @Composable
 private fun AppsTabContent(
     apps: List<InstalledTvApp>,
+    localVideos: List<LocalVideoItem>,
     qrUrl: String,
     onLaunchApp: (String) -> Unit,
+    onPlayLocal: (LocalVideoItem) -> Unit,
+    onRefreshLocal: () -> Unit,
     onOpenPhoneQr: () -> Unit,
     onOpenArgusSettings: () -> Unit,
     onOpenAmbient: () -> Unit,
@@ -1406,6 +1463,32 @@ private fun AppsTabContent(
                     colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
                     shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
                 ) { Text("Focus Grid", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = onRefreshLocal,
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Refresh USB (${localVideos.size})", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+        if (localVideos.isNotEmpty()) {
+            Text("USB & Local Videos", color = ArgusColors.AccentAmber, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(bottom = 14.dp)) {
+                items(localVideos.take(20), key = { it.path }) { vid ->
+                    Card(
+                        onClick = { onPlayLocal(vid) },
+                        modifier = Modifier.width(196.dp).height(64.dp),
+                        shape = CardDefaults.shape(RoundedCornerShape(10.dp)),
+                        colors = CardDefaults.colors(containerColor = Color(0x22FFFFFF), focusedContainerColor = ArgusColors.AccentAmber),
+                        border = CardDefaults.border(focusedBorder = Border(BorderStroke(1.5.dp, ArgusColors.FocusWhite), shape = RoundedCornerShape(10.dp)))
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                            Text(vid.title, color = ArgusColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${vid.sourceLabel} · ${vid.sizeLabel}", color = ArgusColors.TextSecondary, fontSize = 10.sp)
+                        }
+                    }
+                }
             }
         }
         LazyVerticalGrid(
@@ -1798,7 +1881,7 @@ private fun ArgusSettingsModal(
             ) {
                 Column {
                     Text("ArgusTV Settings", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.4.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
+                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.5.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
                 }
                 Button(
                     onClick = onClose,

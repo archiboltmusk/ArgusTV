@@ -13,8 +13,8 @@ android {
         applicationId = "app.argus.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 21
-        versionName = "1.4.0"
+        versionCode = 22
+        versionName = "1.5.0"
 
         ndk {
             // Tuned for 32-bit Android TV projectors (e.g. Portronics Beem 470).
