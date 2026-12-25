@@ -2,13 +2,17 @@ package app.argus.tv.ui
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +21,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,10 +50,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -64,15 +80,22 @@ import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.Text
 import app.argus.tv.data.AddonRepo
 import app.argus.tv.data.AppLauncherRepo
+import app.argus.tv.data.BackupStore
+import app.argus.tv.data.WeatherInfo
+import app.argus.tv.data.WeatherRepo
+import kotlinx.coroutines.runBlocking
 import app.argus.tv.data.CinemetaRepo
 import app.argus.tv.data.InstalledAddon
+import app.argus.tv.CrashLogHelper
 import app.argus.tv.data.InstalledTvApp
+import app.argus.tv.data.PlayerPrefs
 import app.argus.tv.data.LastWatched
 import app.argus.tv.data.MediaItem
 import app.argus.tv.data.QrRemoteServer
 import app.argus.tv.data.ResolvedStream
 import app.argus.tv.data.SyncResult
 import app.argus.tv.data.WatchHistoryStore
+import app.argus.tv.data.WatchlistEntry
 import coil.compose.AsyncImage
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
@@ -103,6 +126,10 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
 
     var popularMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var trendingSeries by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var actionMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var sciFiMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var familyMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var weatherInfo by remember { mutableStateOf<WeatherInfo?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var focusedHero by remember { mutableStateOf<MediaItem?>(null) }
 
@@ -118,10 +145,22 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
     var isSearching by remember { mutableStateOf(false) }
 
     var showQrModal by remember { mutableStateOf(false) }
+    var showAmbient by remember { mutableStateOf(false) }
+    var showCalibration by remember { mutableStateOf(false) }
+    var showArgusSettings by remember { mutableStateOf(false) }
+    var autoPlayPendingId by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     val apps = remember { AppLauncherRepo.loadApps(context) }
-    val lastWatched by historyStore.lastWatchedFlow.collectAsState(initial = null)
+    val historyList by historyStore.historyListFlow.collectAsState(initial = emptyList())
+    val watchlist by historyStore.watchlistFlow.collectAsState(initial = emptyList())
+    var ambientIdleMin by remember { mutableStateOf(PlayerPrefs.getAmbientIdleMinutes(context)) }
+    var sleepTimerMin by remember { mutableStateOf(PlayerPrefs.getSleepTimerMinutes(context)) }
+    var screenDimPct by remember { mutableStateOf(PlayerPrefs.getScreenDimPercent(context)) }
+    var activeProfile by remember { mutableStateOf(PlayerPrefs.getActiveProfile(context)) }
+    var guestLock by remember { mutableStateOf(PlayerPrefs.getGuestLock(context)) }
+    var weatherEnabled by remember { mutableStateOf(PlayerPrefs.getWeatherEnabled(context)) }
+    var lastInteractionMs by remember { mutableStateOf(System.currentTimeMillis()) }
     val recentSearches by historyStore.recentSearchesFlow.collectAsState(initial = emptyList())
     val addons by addonRepo.addonsFlow.collectAsState(initial = emptyList())
     val stremioEmail by addonRepo.stremioEmailFlow.collectAsState(initial = "")
@@ -154,30 +193,158 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         }
     }
 
+    val playResolvedStream: (MediaItem, ResolvedStream, List<ResolvedStream>, String) -> Unit = { modal, stream, allStreams, displayTitle ->
+        if (stream.isDirect && !stream.url.isNullOrBlank()) {
+            val fallbackItems = allStreams
+                .filter { it.isDirect && !it.url.isNullOrBlank() && it.url != stream.url }
+                .take(4)
+            val qualityBadge = listOf(stream.quality, stream.sizeLabel)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            val fallbackLabels = fallbackItems.map { f ->
+                listOf(f.quality, f.sizeLabel, f.addonName)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+            }
+            launchPlayer(
+                context = context,
+                title = displayTitle,
+                url = stream.url,
+                startMs = 0L,
+                fallbackUrls = fallbackItems.mapNotNull { it.url },
+                addonName = stream.addonName,
+                qualityLabel = qualityBadge,
+                streamLabels = fallbackLabels,
+                isSeries = (modal.type == "series"),
+                mediaId = if (modal.type == "series") (selectedEpisode?.id ?: modal.id) else modal.id,
+                mediaType = modal.type
+            )
+        } else if (!stream.infoHash.isNullOrBlank()) {
+            launchExternalMagnet(context, stream.infoHash, modal)
+        }
+    }
+
     val startStreamResolution: (MediaItem, String?) -> Unit = { item, targetId ->
         val resolveId = targetId ?: item.id
         streamJob?.cancel()
         resolvedStreams = emptyList()
         if (addons.none { it.enabled && !it.isInCooldown }) {
             isLoadingStreams = false
+            if (autoPlayPendingId == item.id) {
+                autoPlayPendingId = null
+                showToast("Enable addons in Phone Remote first")
+            }
         } else {
             isLoadingStreams = true
             streamJob = scope.launch {
                 addonRepo.resolveStreamsFlow(item.type, resolveId, directOnly).collect { partial ->
                     if (selectedItem?.id == item.id) {
                         resolvedStreams = partial
+                        val firstDirect = partial.firstOrNull { it.isDirect && !it.url.isNullOrBlank() }
+                        if (autoPlayPendingId == item.id && firstDirect != null) {
+                            autoPlayPendingId = null
+                            val displayTitle = selectedEpisode?.let { "${item.name} · ${it.shortCode}" } ?: item.name
+                            playResolvedStream(item, firstDirect, partial, displayTitle)
+                        }
                     }
                 }
                 isLoadingStreams = false
+                if (autoPlayPendingId == item.id) {
+                    autoPlayPendingId = null
+                    val best = resolvedStreams.firstOrNull()
+                    if (best != null) {
+                        val displayTitle = selectedEpisode?.let { "${item.name} · ${it.shortCode}" } ?: item.name
+                        playResolvedStream(item, best, resolvedStreams, displayTitle)
+                    } else {
+                        showToast("No playable streams found")
+                    }
+                }
             }
         }
     }
 
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
     val qrServer = remember {
         QrRemoteServer(
             port = 8765,
             getAddons = { addons },
             onSearch = { q -> scope.launch { performSearch(q) } },
+            onPlayTitle = { type, id, name ->
+                scope.launch {
+                    showQrModal = false
+                    showAmbient = false
+                    showCalibration = false
+                    autoPlayPendingId = id
+                    val stub = MediaItem(id = id, type = type, name = name.ifBlank { "Loading…" }, year = "", imdbRating = "", runtime = "", genres = emptyList(), description = "", poster = "", background = "", logo = "")
+                    selectedItem = stub
+                    selectedEpisode = null
+                    isLoadingMeta = true
+                    showToast("Starting $name…")
+                    val full = CinemetaRepo.getMeta(type, id) ?: stub
+                    selectedItem = full
+                    isLoadingMeta = false
+                    if (full.type == "series" && full.episodes.isNotEmpty()) {
+                        val ep = full.episodes.first()
+                        selectedEpisode = ep
+                        startStreamResolution(full, ep.id)
+                    } else {
+                        startStreamResolution(full, full.id)
+                    }
+                }
+            },
+            onControl = { action ->
+                scope.launch {
+                    when (action) {
+                        "vol_up" -> audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                        "vol_down" -> audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                        "mute" -> audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                        "ambient" -> { showCalibration = false; showAmbient = !showAmbient }
+                        "calibrate" -> { showAmbient = false; showCalibration = !showCalibration }
+                        "playpause", "rw10", "ff10", "aspect" -> PlayerActivity.dispatchRemoteAction(action)
+                        "back" -> {
+                            if (!PlayerActivity.dispatchRemoteAction("back")) {
+                                when {
+                                    showCalibration -> showCalibration = false
+                                    showAmbient -> showAmbient = false
+                                    showQrModal -> showQrModal = false
+                                    selectedItem != null -> { streamJob?.cancel(); isLoadingStreams = false; selectedItem = null }
+                                    else -> activeTab = ArgusTab.HOME
+                                }
+                            }
+                        }
+                        "home" -> {
+                            PlayerActivity.dispatchRemoteAction("home")
+                            showCalibration = false
+                            showAmbient = false
+                            showQrModal = false
+                            selectedItem = null
+                            activeTab = ArgusTab.HOME
+                        }
+                    }
+                }
+            },
+            getPlaybackStatus = { PlayerActivity.getPlaybackStatusJson() },
+            onSeekTo = { posMs -> PlayerActivity.seekToRemote(posMs) },
+            onSetSleepTimer = { min ->
+                scope.launch {
+                    sleepTimerMin = min
+                    PlayerPrefs.setSleepTimerMinutes(context, min)
+                    showToast(if (min > 0) "Sleep timer: ${min}m" else "Sleep timer Off")
+                }
+            },
+            onPlayUrl = { url, title ->
+                scope.launch {
+                    showQrModal = false
+                    showAmbient = false
+                    showCalibration = false
+                    showToast("Playing $title…")
+                    launchPlayer(context = context, title = title, url = url, startMs = 0L)
+                }
+            },
+            getBackupJson = { runBlocking { BackupStore.exportJson(context, addonRepo, historyStore) } },
+            onRestoreBackup = { raw -> runBlocking { BackupStore.importJson(context, raw, addonRepo, historyStore) } },
+            getLastCrash = { CrashLogHelper.readLastCrash(context) },
+            onClearCrash = { CrashLogHelper.clearLastCrash(context) },
             onAddAddon = { url ->
                 scope.launch {
                     when (val res = addonRepo.addAddonByUrl(url)) {
@@ -228,13 +395,14 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         )
     }
 
-    val qrUrl = remember(showQrModal) { qrServer.getLocalUrl() }
+    val qrUrl = remember { qrServer.getLocalUrl() }
     val qrBitmap = remember(showQrModal, qrUrl) {
         if (showQrModal) QrRemoteServer.generateQrBitmap(qrUrl) else null
     }
 
-    DisposableEffect(showQrModal) {
-        if (showQrModal) qrServer.start() else qrServer.stop()
+    // Always-on Phone Remote server so typing on the TV keyboard is never needed
+    DisposableEffect(Unit) {
+        qrServer.start()
         onDispose { qrServer.stop() }
     }
 
@@ -245,12 +413,42 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         trendingSeries = series
         focusedHero = movies.firstOrNull() ?: series.firstOrNull()
         isLoading = false
+        launch { actionMovies = CinemetaRepo.getCatalogByGenre("movie", "Action") }
+        launch { sciFiMovies = CinemetaRepo.getCatalogByGenre("movie", "Sci-Fi") }
+        launch { familyMovies = CinemetaRepo.getCatalogByGenre("movie", "Animation") }
+    }
+
+    LaunchedEffect(weatherEnabled) {
+        if (!weatherEnabled) {
+            weatherInfo = null
+            return@LaunchedEffect
+        }
+        while (weatherEnabled) {
+            weatherInfo = WeatherRepo.getWeather(city = PlayerPrefs.getWeatherCity(context))
+            delay(30L * 60L * 1000L)
+        }
+    }
+
+    LaunchedEffect(sleepTimerMin) {
+        if (sleepTimerMin <= 0) return@LaunchedEffect
+        delay(sleepTimerMin * 60_000L)
+        PlayerActivity.dispatchRemoteAction("home")
+        sleepTimerMin = 0
+        PlayerPrefs.setSleepTimerMinutes(context, 0)
+        showAmbient = true
+        showToast("Sleep timer ended — goodnight")
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             clockText = formatClock()
             isOnline = checkOnline(context)
+            val idleLimitMs = ambientIdleMin * 60_000L
+            if (ambientIdleMin > 0 && !showAmbient && !showCalibration && !showQrModal && !showArgusSettings && selectedItem == null) {
+                if (System.currentTimeMillis() - lastInteractionMs >= idleLimitMs) {
+                    showAmbient = true
+                }
+            }
             delay(30_000L)
         }
     }
@@ -276,8 +474,11 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         }
     }
 
-    BackHandler(enabled = showQrModal || selectedItem != null || activeTab != ArgusTab.HOME) {
+    BackHandler(enabled = showArgusSettings || showCalibration || showAmbient || showQrModal || selectedItem != null || activeTab != ArgusTab.HOME) {
         when {
+            showArgusSettings -> showArgusSettings = false
+            showCalibration -> showCalibration = false
+            showAmbient -> showAmbient = false
             showQrModal -> showQrModal = false
             selectedItem != null -> {
                 streamJob?.cancel()
@@ -292,6 +493,12 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         modifier = Modifier
             .fillMaxSize()
             .background(ArgusColors.Canvas)
+            .onPreviewKeyEvent {
+                if (it.type == KeyEventType.KeyDown) {
+                    lastInteractionMs = System.currentTimeMillis()
+                }
+                false
+            }
     ) {
         val heroItem = when (activeTab) {
             ArgusTab.MOVIES -> focusedHero?.takeIf { it.type == "movie" } ?: popularMovies.firstOrNull()
@@ -342,8 +549,10 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
             ArgusTopBar(
                 activeTab = activeTab,
                 clockText = clockText,
+                weatherText = if (weatherEnabled) weatherInfo?.compactBadge.orEmpty() else "",
                 isOnline = isOnline,
-                onSelectTab = { activeTab = it }
+                onSelectTab = { lastInteractionMs = System.currentTimeMillis(); activeTab = it },
+                onOpenSettings = { lastInteractionMs = System.currentTimeMillis(); showArgusSettings = true }
             )
 
             Box(
@@ -356,13 +565,24 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                         heroItem = heroItem,
                         popularMovies = popularMovies,
                         trendingSeries = trendingSeries,
-                        lastWatched = lastWatched,
+                        actionMovies = actionMovies,
+                        sciFiMovies = sciFiMovies,
+                        familyMovies = familyMovies,
+                        activeProfile = activeProfile,
+                        historyList = historyList,
+                        watchlist = watchlist,
                         apps = apps,
                         isLoading = isLoading,
-                        onFocusItem = { focusedHero = it },
-                        onOpenDetail = openDetail,
-                        onResume = { entry -> launchPlayer(context, entry.title, entry.url, entry.positionMs) },
-                        onLaunchApp = { pkg -> AppLauncherRepo.launch(context, pkg) }
+                        onFocusItem = { lastInteractionMs = System.currentTimeMillis(); focusedHero = it },
+                        onOpenDetail = { lastInteractionMs = System.currentTimeMillis(); openDetail(it) },
+                        onResume = { entry -> lastInteractionMs = System.currentTimeMillis(); launchPlayer(context, entry.title, entry.url, entry.positionMs) },
+                        onClearHistory = {
+                            scope.launch {
+                                historyList.forEach { historyStore.removeHistoryItem(it.url) }
+                                showToast("Cleared Continue Watching")
+                            }
+                        },
+                        onLaunchApp = { pkg -> lastInteractionMs = System.currentTimeMillis(); AppLauncherRepo.launch(context, pkg) }
                     )
 
                     ArgusTab.MOVIES -> CatalogTabContent(
@@ -387,7 +607,7 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
 
                     ArgusTab.SEARCH -> SearchTabContent(
                         query = searchQuery,
-                        onQueryChange = { searchQuery = it },
+                        qrUrl = qrUrl,
                         results = searchResults,
                         isSearching = isSearching,
                         suggested = (popularMovies.take(8) + trendingSeries.take(8)).take(12),
@@ -416,13 +636,24 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                             }
                         },
                         onOpenPhoneQr = { showQrModal = true },
-                        onToggleAddon = { url -> scope.launch { addonRepo.toggleAddon(url) } },
-                        onRemoveAddon = { url -> scope.launch { addonRepo.removeAddon(url) } }
+                        onToggleAddon = { url ->
+                            if (guestLock) showToast("Locked by Guest Lock")
+                            else scope.launch { addonRepo.toggleAddon(url) }
+                        },
+                        onRemoveAddon = { url ->
+                            if (guestLock) showToast("Locked by Guest Lock")
+                            else scope.launch { addonRepo.removeAddon(url) }
+                        }
                     )
 
                     ArgusTab.APPS -> AppsTabContent(
                         apps = apps,
-                        onLaunchApp = { pkg -> AppLauncherRepo.launch(context, pkg) }
+                        qrUrl = qrUrl,
+                        onLaunchApp = { pkg -> AppLauncherRepo.launch(context, pkg) },
+                        onOpenPhoneQr = { showQrModal = true },
+                        onOpenArgusSettings = { showArgusSettings = true },
+                        onOpenAmbient = { showAmbient = true },
+                        onOpenCalibration = { showCalibration = true }
                     )
                 }
             }
@@ -461,6 +692,22 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                 isLoadingStreams = isLoadingStreams,
                 addonCount = addons.count { it.enabled && !it.isInCooldown },
                 selectedEpisode = selectedEpisode,
+                isWatchlisted = watchlist.any { it.id == modal.id && it.type == modal.type },
+                onToggleWatchlist = {
+                    scope.launch {
+                        val added = historyStore.toggleWatchlist(
+                            WatchlistEntry(
+                                id = modal.id,
+                                type = modal.type,
+                                name = modal.name,
+                                poster = modal.poster,
+                                year = modal.year,
+                                imdbRating = modal.imdbRating
+                            )
+                        )
+                        showToast(if (added) "Saved to My Watchlist" else "Removed from Watchlist")
+                    }
+                },
                 onSelectEpisode = { ep ->
                     selectedEpisode = ep
                     startStreamResolution(modal, ep.id)
@@ -492,9 +739,27 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                             addonName = stream.addonName,
                             qualityLabel = qualityBadge,
                             streamLabels = fallbackLabels,
-                            isSeries = (modal.type == "series")
+                            isSeries = (modal.type == "series"),
+                            mediaId = selectedEpisode?.id ?: modal.id,
+                            mediaType = modal.type
                         )
                     } else if (!stream.infoHash.isNullOrBlank()) {
+                        launchExternalMagnet(context, stream.infoHash, modal)
+                    }
+                },
+                onVoteStream = { stream, upvote ->
+                    val targetUrl = stream.url
+                    if (!targetUrl.isNullOrBlank()) {
+                        scope.launch {
+                            addonRepo.recordStreamOutcome(targetUrl, stream.addonName, success = upvote)
+                            showToast(if (upvote) "Trusted ${stream.addonName} (+150)" else "Hidden dead link (−200)")
+                        }
+                    } else {
+                        showToast(if (upvote) "Saved preference" else "Hidden stream")
+                    }
+                },
+                onSendToNuvio = { stream ->
+                    if (!stream.infoHash.isNullOrBlank()) {
                         launchExternalMagnet(context, stream.infoHash, modal)
                     }
                 },
@@ -512,6 +777,73 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         if (showQrModal) {
             QrRemoteModal(url = qrUrl, qrBitmap = qrBitmap, onClose = { showQrModal = false })
         }
+
+        if (showAmbient) {
+            AmbientModeOverlay(
+                clockText = clockText,
+                weatherInfo = if (weatherEnabled) weatherInfo else null,
+                backdropUrl = heroItem?.backdropUrl.orEmpty(),
+                onDismiss = { showAmbient = false }
+            )
+        }
+
+        if (showCalibration) {
+            CalibrationGridOverlay(onDismiss = { showCalibration = false })
+        }
+
+        if (showArgusSettings) {
+            ArgusSettingsModal(
+                qrUrl = qrUrl,
+                ambientIdleMin = ambientIdleMin,
+                onAmbientIdleChange = {
+                    ambientIdleMin = it
+                    lastInteractionMs = System.currentTimeMillis()
+                    PlayerPrefs.setAmbientIdleMinutes(context, it)
+                },
+                sleepTimerMin = sleepTimerMin,
+                onSleepTimerChange = {
+                    sleepTimerMin = it
+                    PlayerPrefs.setSleepTimerMinutes(context, it)
+                },
+                screenDimPct = screenDimPct,
+                onScreenDimChange = {
+                    screenDimPct = it
+                    PlayerPrefs.setScreenDimPercent(context, it)
+                },
+                activeProfile = activeProfile,
+                onProfileChange = {
+                    activeProfile = it
+                    PlayerPrefs.setActiveProfile(context, it)
+                },
+                guestLock = guestLock,
+                onGuestLockChange = {
+                    guestLock = it
+                    PlayerPrefs.setGuestLock(context, it)
+                },
+                weatherEnabled = weatherEnabled,
+                onWeatherEnabledChange = {
+                    weatherEnabled = it
+                    PlayerPrefs.setWeatherEnabled(context, it)
+                },
+                onOpenCalibration = {
+                    showArgusSettings = false
+                    showAmbient = false
+                    showCalibration = true
+                },
+                onClose = {
+                    lastInteractionMs = System.currentTimeMillis()
+                    showArgusSettings = false
+                }
+            )
+        }
+
+        if (screenDimPct > 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = (screenDimPct / 100f).coerceIn(0f, 0.45f)))
+            )
+        }
     }
 }
 
@@ -520,12 +852,18 @@ private fun HomeTabContent(
     heroItem: MediaItem?,
     popularMovies: List<MediaItem>,
     trendingSeries: List<MediaItem>,
-    lastWatched: LastWatched?,
+    actionMovies: List<MediaItem>,
+    sciFiMovies: List<MediaItem>,
+    familyMovies: List<MediaItem>,
+    activeProfile: String,
+    historyList: List<LastWatched>,
+    watchlist: List<WatchlistEntry>,
     apps: List<InstalledTvApp>,
     isLoading: Boolean,
     onFocusItem: (MediaItem) -> Unit,
     onOpenDetail: (MediaItem) -> Unit,
     onResume: (LastWatched) -> Unit,
+    onClearHistory: () -> Unit = {},
     onLaunchApp: (String) -> Unit
 ) {
     LazyColumn(
@@ -534,8 +872,34 @@ private fun HomeTabContent(
         verticalArrangement = Arrangement.spacedBy(22.dp)
     ) {
         item { HeroInfoBlock(heroItem = heroItem, isLoading = isLoading) }
-        if (lastWatched != null) {
-            item { ContinueWatchingStrip(entry = lastWatched, onResume = { onResume(lastWatched) }) }
+        if (historyList.isNotEmpty()) {
+            item {
+                ContinueWatchingRail(
+                    entries = historyList.take(8),
+                    onResume = onResume,
+                    onClearAll = { onClearHistory() }
+                )
+            }
+        }
+        if (watchlist.isNotEmpty()) {
+            item {
+                RailHeader(title = "My Watchlist", trailing = "${watchlist.size} saved")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(watchlist, key = { "wl_${it.type}_${it.id}" }) { w ->
+                        val mi = MediaItem(
+                            id = w.id, type = w.type, name = w.name, year = w.year,
+                            imdbRating = w.imdbRating, runtime = "", genres = emptyList(),
+                            description = "", poster = w.poster, background = w.poster, logo = ""
+                        )
+                        PosterCard(
+                            item = mi,
+                            isTopTen = false,
+                            onClick = { onOpenDetail(mi) },
+                            modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(mi) }
+                        )
+                    }
+                }
+            }
         }
         item {
             RailHeader(title = "Popular Movies", trailing = if (popularMovies.isNotEmpty()) "${popularMovies.size} titles ›" else "")
@@ -562,6 +926,46 @@ private fun HomeTabContent(
                         onClick = { onOpenDetail(item) },
                         modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) }
                     )
+                }
+            }
+        }
+        if (activeProfile == "Kids" && familyMovies.isNotEmpty()) {
+            item {
+                RailHeader(title = "Family & Animation", trailing = "Kids Profile")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(familyMovies.take(16), key = { "fam_k_${it.id}" }) { item ->
+                        PosterCard(item = item, onClick = { onOpenDetail(item) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) })
+                    }
+                }
+            }
+        }
+        if (activeProfile != "Kids" && actionMovies.isNotEmpty()) {
+            item {
+                RailHeader(title = "Action Movies", trailing = "")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(actionMovies.take(16), key = { "act_${it.id}" }) { item ->
+                        PosterCard(item = item, onClick = { onOpenDetail(item) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) })
+                    }
+                }
+            }
+        }
+        if (activeProfile != "Kids" && sciFiMovies.isNotEmpty()) {
+            item {
+                RailHeader(title = "Sci-Fi Movies", trailing = "")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(sciFiMovies.take(16), key = { "sci_${it.id}" }) { item ->
+                        PosterCard(item = item, onClick = { onOpenDetail(item) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) })
+                    }
+                }
+            }
+        }
+        if (activeProfile != "Kids" && familyMovies.isNotEmpty()) {
+            item {
+                RailHeader(title = "Family & Animation", trailing = "")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(familyMovies.take(16), key = { "fam_${it.id}" }) { item ->
+                        PosterCard(item = item, onClick = { onOpenDetail(item) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) })
+                    }
                 }
             }
         }
@@ -627,7 +1031,7 @@ private fun CatalogTabContent(
 @Composable
 private fun SearchTabContent(
     query: String,
-    onQueryChange: (String) -> Unit,
+    qrUrl: String,
     results: List<MediaItem>,
     isSearching: Boolean,
     suggested: List<MediaItem>,
@@ -642,45 +1046,55 @@ private fun SearchTabContent(
             .fillMaxSize()
             .padding(horizontal = 36.dp)
     ) {
+        // D-pad-safe Search Pill (replaces trapping BasicTextField — type on phone, zero soft keyboard!)
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0x1EFFFFFF))
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                singleLine = true,
-                textStyle = TextStyle(color = ArgusColors.TextPrimary, fontSize = 15.sp),
-                cursorBrush = SolidColor(ArgusColors.AccentAmber),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onRunSearch(query) }),
-                decorationBox = { inner ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text("Search Argus movies & series…", color = ArgusColors.TextMuted, fontSize = 15.sp)
-                        inner()
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            )
+            Card(
+                onClick = onOpenPhoneQr,
+                modifier = Modifier.weight(1f).height(50.dp),
+                shape = CardDefaults.shape(RoundedCornerShape(12.dp)),
+                colors = CardDefaults.colors(
+                    containerColor = Color(0x20FFFFFF),
+                    focusedContainerColor = Color(0x34FFFFFF)
+                ),
+                border = CardDefaults.border(
+                    border = Border(BorderStroke(1.dp, ArgusColors.GlassBorder), shape = RoundedCornerShape(12.dp)),
+                    focusedBorder = Border(BorderStroke(2.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(12.dp))
+                )
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (query.isNotBlank()) "Showing: \"$query\"  —  tap to search on phone"
+                        else "Search on your phone at $qrUrl  (no TV keyboard)",
+                        color = if (query.isNotBlank()) ArgusColors.TextPrimary else ArgusColors.TextSecondary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Button(
                 onClick = onOpenPhoneQr,
                 colors = ButtonDefaults.colors(containerColor = ArgusColors.AccentAmber, contentColor = Color(0xFF0A0B0D), focusedContainerColor = ArgusColors.FocusWhite, focusedContentColor = Color(0xFF0A0B0D)),
-                shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                shape = ButtonDefaults.shape(RoundedCornerShape(10.dp))
             ) {
                 Text("Phone QR", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
             }
-            Button(
-                onClick = { onRunSearch(query) },
-                colors = ButtonDefaults.colors(containerColor = Color(0x30FFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.FocusWhite, focusedContentColor = Color(0xFF0A0B0D)),
-                shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
-            ) {
-                Text(if (isSearching) "…" else "Search", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            if (query.isNotBlank()) {
+                Button(
+                    onClick = { onRunSearch(query) },
+                    colors = ButtonDefaults.colors(containerColor = Color(0x30FFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.FocusWhite, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(10.dp))
+                ) {
+                    Text(if (isSearching) "…" else "Refresh", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
 
@@ -917,9 +1331,83 @@ private fun AddonsTabContent(
 }
 
 @Composable
-private fun AppsTabContent(apps: List<InstalledTvApp>, onLaunchApp: (String) -> Unit) {
+private fun AppsTabContent(
+    apps: List<InstalledTvApp>,
+    qrUrl: String,
+    onLaunchApp: (String) -> Unit,
+    onOpenPhoneQr: () -> Unit,
+    onOpenArgusSettings: () -> Unit,
+    onOpenAmbient: () -> Unit,
+    onOpenCalibration: () -> Unit
+) {
+    val context = LocalContext.current
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 36.dp)) {
-        Text("Installed Projector Apps", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Projector Tools & Apps", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Button(
+                onClick = onOpenPhoneQr,
+                colors = ButtonDefaults.colors(containerColor = ArgusColors.AccentAmber, contentColor = Color(0xFF0A0B0D), focusedContainerColor = ArgusColors.FocusWhite, focusedContentColor = Color(0xFF0A0B0D)),
+                shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+            ) { Text("Phone Remote ($qrUrl)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 14.dp)
+        ) {
+            item {
+                Button(
+                    onClick = onOpenArgusSettings,
+                    colors = ButtonDefaults.colors(containerColor = ArgusColors.AccentAmber, contentColor = Color(0xFF0A0B0D), focusedContainerColor = ArgusColors.FocusWhite, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Argus Settings", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+            }
+            item {
+                Button(
+                    onClick = { onLaunchApp("com.htc.luminaos") },
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Projector Controls", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = { openSystemSettings(context, Settings.ACTION_SETTINGS) },
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Settings", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = { openSystemSettings(context, Settings.ACTION_WIFI_SETTINGS) },
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Wi-Fi", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = { openSystemSettings(context, Settings.ACTION_BLUETOOTH_SETTINGS) },
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Bluetooth", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = onOpenAmbient,
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Ambient", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            item {
+                Button(
+                    onClick = onOpenCalibration,
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary, focusedContainerColor = ArgusColors.AccentAmber, focusedContentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Focus Grid", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
         LazyVerticalGrid(
             columns = GridCells.Fixed(5),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -956,28 +1444,61 @@ private fun HeroInfoBlock(heroItem: MediaItem?, isLoading: Boolean) {
 }
 
 @Composable
-private fun ContinueWatchingStrip(entry: LastWatched, onResume: () -> Unit) {
-    Card(
-        onClick = onResume,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp).height(68.dp),
-        shape = CardDefaults.shape(RoundedCornerShape(14.dp)),
-        colors = CardDefaults.colors(containerColor = Color(0x20FFFFFF)),
-        border = CardDefaults.border(
-            border = Border(BorderStroke(0.5.dp, ArgusColors.GlassBorder), shape = RoundedCornerShape(14.dp)),
-            focusedBorder = Border(BorderStroke(2.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(14.dp))
-        )
-    ) {
+private fun ContinueWatchingRail(
+    entries: List<LastWatched>,
+    onResume: (LastWatched) -> Unit,
+    onClearAll: () -> Unit = {}
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
-                Text("CONTINUE WATCHING", color = ArgusColors.AccentAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-                Text(entry.title, color = ArgusColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Continue Watching", color = ArgusColors.TextPrimary, fontSize = 17.5.sp, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (entries.size > 1) {
+                    Text("${entries.size} titles", color = ArgusColors.TextSecondary, fontSize = 12.sp)
+                }
+                Card(
+                    onClick = onClearAll,
+                    shape = CardDefaults.shape(RoundedCornerShape(8.dp)),
+                    colors = CardDefaults.colors(containerColor = Color(0x1EFFFFFF), focusedContainerColor = ArgusColors.AccentAmber),
+                    border = CardDefaults.border(focusedBorder = Border(BorderStroke(1.dp, ArgusColors.FocusWhite), shape = RoundedCornerShape(8.dp)))
+                ) {
+                    Text("Clear", color = ArgusColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                }
             }
-            Box(modifier = Modifier.width(120.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x28FFFFFF))) {
-                Box(modifier = Modifier.fillMaxWidth(entry.progress).height(4.dp).clip(RoundedCornerShape(2.dp)).background(ArgusColors.AccentAmber))
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 36.dp)
+        ) {
+            items(entries, key = { "${it.title}_${it.url}" }) { entry ->
+                Card(
+                    onClick = { onResume(entry) },
+                    modifier = Modifier.width(248.dp).height(76.dp),
+                    shape = CardDefaults.shape(RoundedCornerShape(14.dp)),
+                    scale = CardDefaults.scale(focusedScale = 1.04f),
+                    colors = CardDefaults.colors(containerColor = Color(0x22FFFFFF)),
+                    border = CardDefaults.border(
+                        border = Border(BorderStroke(0.5.dp, ArgusColors.GlassBorder), shape = RoundedCornerShape(14.dp)),
+                        focusedBorder = Border(BorderStroke(2.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(14.dp))
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("RESUME", color = ArgusColors.AccentAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                            Text(entry.title, color = ArgusColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x28FFFFFF))) {
+                            Box(modifier = Modifier.fillMaxWidth(entry.progress.coerceIn(0.03f, 1f)).height(4.dp).clip(RoundedCornerShape(2.dp)).background(ArgusColors.AccentAmber))
+                        }
+                    }
+                }
             }
         }
     }
@@ -1034,7 +1555,9 @@ private fun launchPlayer(
     addonName: String = "",
     qualityLabel: String = "",
     streamLabels: List<String> = emptyList(),
-    isSeries: Boolean = false
+    isSeries: Boolean = false,
+    mediaId: String = "",
+    mediaType: String = "movie"
 ) {
     val intent = Intent(context, PlayerActivity::class.java).apply {
         putExtra(PlayerActivity.EXTRA_TITLE, title)
@@ -1043,6 +1566,8 @@ private fun launchPlayer(
         putExtra(PlayerActivity.EXTRA_ADDON_NAME, addonName)
         putExtra(PlayerActivity.EXTRA_QUALITY_LABEL, qualityLabel)
         putExtra(PlayerActivity.EXTRA_IS_SERIES, isSeries)
+        putExtra(PlayerActivity.EXTRA_MEDIA_ID, mediaId)
+        putExtra(PlayerActivity.EXTRA_MEDIA_TYPE, mediaType)
         if (fallbackUrls.isNotEmpty()) {
             putStringArrayListExtra(PlayerActivity.EXTRA_FALLBACK_URLS, ArrayList(fallbackUrls))
         }
@@ -1078,6 +1603,540 @@ private fun checkOnline(context: Context): Boolean {
     val network = cm.activeNetwork ?: return false
     val caps = cm.getNetworkCapabilities(network) ?: return false
     return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}
+
+@Composable
+private fun AmbientModeOverlay(clockText: String, weatherInfo: WeatherInfo? = null, backdropUrl: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val dateText = remember { SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date()) }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF060709))
+            .clickable { onDismiss() }
+    ) {
+        if (backdropUrl.isNotBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context).data(backdropUrl).size(960, 540).crossfade(500).build(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = 0.24f,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Column(
+            modifier = Modifier.align(Alignment.BottomStart).padding(start = 52.dp, bottom = 52.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(clockText, color = Color.White.copy(alpha = 0.90f), fontSize = 68.sp, fontWeight = FontWeight.Light)
+            Text(dateText, color = ArgusColors.AccentAmber.copy(alpha = 0.85f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+            if (weatherInfo != null) {
+                Text(
+                    text = "${weatherInfo.icon} ${weatherInfo.tempC}°C · ${weatherInfo.condition} · ${weatherInfo.city} · Sunrise ${weatherInfo.sunrise} / Sunset ${weatherInfo.sunset}",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 13.5.sp
+                )
+            }
+            Text("Press Back to return to ArgusTV", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun CalibrationGridOverlay(onDismiss: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable { onDismiss() }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val cols = 16
+            val rows = 9
+            for (i in 0..cols) {
+                val x = (w / cols) * i
+                drawLine(Color.White.copy(alpha = 0.28f), Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
+            }
+            for (j in 0..rows) {
+                val y = (h / rows) * j
+                drawLine(Color.White.copy(alpha = 0.28f), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+            }
+            // Border & center crosshairs for Beem 470 keystone/focus alignment
+            drawRect(Color(0xFFE8A95C), Offset(2f, 2f), Size(w - 4f, h - 4f), style = Stroke(width = 4f))
+            drawLine(Color(0xFFE8A95C), Offset(w / 2f, 0f), Offset(w / 2f, h), strokeWidth = 2f)
+            drawLine(Color(0xFFE8A95C), Offset(0f, h / 2f), Offset(w, h / 2f), strokeWidth = 2f)
+            drawCircle(Color.White, radius = minOf(w, h) * 0.38f, center = Offset(w / 2f, h / 2f), style = Stroke(width = 2.5f))
+            // Greyscale ramp along bottom for brightness/contrast check
+            val steps = 8
+            val barW = (w * 0.6f) / steps
+            val startX = w * 0.2f
+            val barY = h - 72f
+            for (s in 0 until steps) {
+                val v = s / (steps - 1f)
+                drawRect(Color(v, v, v), Offset(startX + s * barW, barY), Size(barW, 38f))
+            }
+        }
+        Text(
+            "Beem 470 Focus & Calibration Grid · Press Back to close",
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 18.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xAA000000))
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+        )
+    }
+}
+
+private fun openSystemSettings(context: Context, action: String) {
+    runCatching {
+        context.startActivity(Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+    }.onFailure {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+        }
+    }
+}
+
+@Composable
+private fun ArgusSettingsModal(
+    qrUrl: String,
+    ambientIdleMin: Int,
+    onAmbientIdleChange: (Int) -> Unit,
+    sleepTimerMin: Int,
+    onSleepTimerChange: (Int) -> Unit,
+    screenDimPct: Int,
+    onScreenDimChange: (Int) -> Unit,
+    activeProfile: String,
+    onProfileChange: (String) -> Unit,
+    guestLock: Boolean,
+    onGuestLockChange: (Boolean) -> Unit,
+    weatherEnabled: Boolean,
+    onWeatherEnabledChange: (Boolean) -> Unit,
+    onOpenCalibration: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val firstRowRequester = remember { FocusRequester() }
+
+    var audioLang by remember { mutableStateOf(PlayerPrefs.getPreferredAudio(context)) }
+    var subSize by remember { mutableStateOf(PlayerPrefs.getSubSizeIndex(context)) }
+    var aspect by remember { mutableStateOf(PlayerPrefs.getAspectIndex(context)) }
+    var speed by remember { mutableStateOf(PlayerPrefs.getSpeedIndex(context)) }
+    var timeoutMs by remember { mutableStateOf(PlayerPrefs.getAddonTimeoutMs(context)) }
+    var boostLevel by remember { mutableStateOf(PlayerPrefs.getDialogueBoostLevel(context)) }
+    var eqPreset by remember { mutableStateOf(PlayerPrefs.getEqPreset(context)) }
+    var autoNext by remember { mutableStateOf(PlayerPrefs.getAutoPlayNext(context)) }
+    var boostTrusted by remember { mutableStateOf(PlayerPrefs.getBoostTrustedHosts(context)) }
+    var hasCrash by remember { mutableStateOf(CrashLogHelper.readLastCrash(context).isNotBlank()) }
+
+    val subLabels = listOf("Small", "Medium", "Large")
+    val subPreviewSp = listOf(13.sp, 16.sp, 20.sp)
+    val aspectLabels = listOf("Fit", "Fill", "Zoom")
+    val speedLabels = listOf("0.75×", "1.0×", "1.25×", "1.5×")
+
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { firstRowRequester.requestFocus() }
+    }
+
+    val cycleAudio: (Int) -> Unit = { dir ->
+        val opts = listOf("hi", "en", "orig")
+        val next = (opts.indexOf(audioLang).coerceAtLeast(0) + dir + opts.size) % opts.size
+        audioLang = opts[next]
+        PlayerPrefs.setPreferredAudio(context, audioLang)
+    }
+    val cycleSubSize: (Int) -> Unit = { dir ->
+        subSize = (subSize + dir + subLabels.size) % subLabels.size
+        PlayerPrefs.setSubSizeIndex(context, subSize)
+    }
+    val cycleAspect: (Int) -> Unit = { dir ->
+        aspect = (aspect + dir + aspectLabels.size) % aspectLabels.size
+        PlayerPrefs.setAspectIndex(context, aspect)
+    }
+    val cycleSpeed: (Int) -> Unit = { dir ->
+        speed = (speed + dir + speedLabels.size) % speedLabels.size
+        PlayerPrefs.setSpeedIndex(context, speed)
+    }
+    val cycleTimeout: (Int) -> Unit = { dir ->
+        val opts = listOf(3000, 5500, 8000)
+        val next = (opts.indexOf(timeoutMs).coerceAtLeast(1) + dir + opts.size) % opts.size
+        timeoutMs = opts[next]
+        PlayerPrefs.setAddonTimeoutMs(context, timeoutMs)
+    }
+    val cycleAmbient: (Int) -> Unit = { dir ->
+        val opts = listOf(0, 5, 10)
+        val next = (opts.indexOf(ambientIdleMin).coerceAtLeast(1) + dir + opts.size) % opts.size
+        onAmbientIdleChange(opts[next])
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xE0060709)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .width(660.dp)
+                .heightIn(max = 472.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xFF14161A))
+                .focusGroup()
+                .padding(horizontal = 26.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("ArgusTV Settings", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.4.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
+                }
+                Button(
+                    onClick = onClose,
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color(0x28FFFFFF),
+                        contentColor = Color.White,
+                        focusedContainerColor = ArgusColors.AccentAmber,
+                        focusedContentColor = Color.Black
+                    ),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                ) { Text("Done", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(vertical = 2.dp)
+            ) {
+                item {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    ) {
+                        item {
+                            QuickToolPill("Projector Controls") {
+                                onClose()
+                                AppLauncherRepo.launch(context, "com.htc.luminaos")
+                            }
+                        }
+                        item { QuickToolPill("Wi-Fi") { onClose(); openSystemSettings(context, Settings.ACTION_WIFI_SETTINGS) } }
+                        item { QuickToolPill("Bluetooth") { onClose(); openSystemSettings(context, Settings.ACTION_BLUETOOTH_SETTINGS) } }
+                        item { QuickToolPill("Focus Grid") { onOpenCalibration() } }
+                    }
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Preferred Audio",
+                        value = when (audioLang) { "hi" -> "Hindi (Default)"; "en" -> "English"; else -> "Original" },
+                        modifier = Modifier.focusRequester(firstRowRequester),
+                        onStep = cycleAudio
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Subtitle Size",
+                        value = subLabels[subSize],
+                        previewText = "Sample subtitle preview",
+                        previewFontSize = subPreviewSp[subSize],
+                        onStep = cycleSubSize
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Default Aspect Ratio",
+                        value = aspectLabels[aspect],
+                        onStep = cycleAspect
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Default Playback Speed",
+                        value = speedLabels[speed],
+                        onStep = cycleSpeed
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Addon Search Timeout",
+                        value = when (timeoutMs) { 3000 -> "Fast (3s)"; 8000 -> "Thorough (8s)"; else -> "Balanced (5.5s)" },
+                        onStep = cycleTimeout
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "PixelDrain & HubCloud Boost",
+                        value = if (boostTrusted) "ON" else "OFF",
+                        onStep = {
+                            boostTrusted = !boostTrusted
+                            PlayerPrefs.setBoostTrustedHosts(context, boostTrusted)
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Dialogue Boost / Night Mode",
+                        value = when (boostLevel) { 1 -> "Dialogue (+6 dB)"; 2 -> "Night (+10 dB)"; else -> "Off" },
+                        onStep = { dir ->
+                            boostLevel = (boostLevel + dir + 3) % 3
+                            PlayerPrefs.setDialogueBoostLevel(context, boostLevel)
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Auto-Play Next Episode",
+                        value = if (autoNext) "ON" else "OFF",
+                        onStep = {
+                            autoNext = !autoNext
+                            PlayerPrefs.setAutoPlayNext(context, autoNext)
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Equalizer Preset",
+                        value = PlayerActivity.EQ_PRESET_LABELS[eqPreset.coerceIn(0, 4)],
+                        onStep = { dir ->
+                            eqPreset = (eqPreset + dir + 5) % 5
+                            PlayerPrefs.setEqPreset(context, eqPreset)
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Sleep Timer",
+                        value = if (sleepTimerMin == 0) "Off" else "$sleepTimerMin min",
+                        onStep = { dir ->
+                            val opts = listOf(0, 15, 30, 60, 90)
+                            val next = (opts.indexOf(sleepTimerMin).coerceAtLeast(0) + dir + opts.size) % opts.size
+                            onSleepTimerChange(opts[next])
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Screen Dimming (Bedtime)",
+                        value = "$screenDimPct%",
+                        onStep = { dir ->
+                            val opts = listOf(0, 10, 20, 30, 40)
+                            val next = (opts.indexOf(screenDimPct).coerceAtLeast(0) + dir + opts.size) % opts.size
+                            onScreenDimChange(opts[next])
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Active Profile",
+                        value = activeProfile,
+                        onStep = { dir ->
+                            val opts = listOf("Personal", "Family", "Kids")
+                            val next = (opts.indexOf(activeProfile).coerceAtLeast(0) + dir + opts.size) % opts.size
+                            onProfileChange(opts[next])
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Guest Lock (Addon Edits)",
+                        value = if (guestLock) "LOCKED" else "Unlocked",
+                        onStep = { onGuestLockChange(!guestLock) }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Weather Badge (Purulia)",
+                        value = if (weatherEnabled) "ON" else "OFF",
+                        onStep = { onWeatherEnabledChange(!weatherEnabled) }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
+                        label = "Ambient Idle Timer",
+                        value = when (ambientIdleMin) { 0 -> "Off"; 10 -> "10 min"; else -> "5 min" },
+                        onStep = cycleAmbient
+                    )
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x14FFFFFF))
+                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Family-Safe Adult Filter", color = ArgusColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text("LOCKED ON", color = ArgusColors.DirectGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x14FFFFFF))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (hasCrash) "Crash saved — report at $qrUrl" else "Diagnostics: All healthy",
+                            color = if (hasCrash) ArgusColors.AccentAmber else ArgusColors.TextSecondary,
+                            fontSize = 12.5.sp
+                        )
+                        if (hasCrash) {
+                            Button(
+                                onClick = { CrashLogHelper.clearLastCrash(context); hasCrash = false },
+                                colors = ButtonDefaults.colors(
+                                    containerColor = Color(0x28FF5A5A),
+                                    contentColor = Color(0xFFFFB4B4),
+                                    focusedContainerColor = Color(0xFFFF5A5A),
+                                    focusedContentColor = Color.White
+                                ),
+                                shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                            ) { Text("Clear", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickToolPill(label: String, onClick: () -> Unit) {
+    Card(
+        onClick = onClick,
+        shape = CardDefaults.shape(RoundedCornerShape(9.dp)),
+        scale = CardDefaults.scale(focusedScale = 1.04f),
+        border = CardDefaults.border(
+            border = Border(BorderStroke(0.5.dp, ArgusColors.GlassBorder), shape = RoundedCornerShape(9.dp)),
+            focusedBorder = Border(BorderStroke(1.5.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(9.dp))
+        ),
+        colors = CardDefaults.colors(
+            containerColor = Color(0x22FFFFFF),
+            focusedContainerColor = ArgusColors.AccentAmber
+        )
+    ) {
+        Text(
+            text = label,
+            color = ArgusColors.TextPrimary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        )
+    }
+}
+
+@Composable
+private fun SettingsCycleRow(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    previewText: String? = null,
+    previewFontSize: androidx.compose.ui.unit.TextUnit = 14.sp,
+    onStep: (Int) -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Card(
+        onClick = { onStep(1) },
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                        Key.DirectionLeft -> { onStep(-1); true }
+                        Key.DirectionRight -> { onStep(1); true }
+                        else -> false
+                    }
+                } else false
+            },
+        shape = CardDefaults.shape(RoundedCornerShape(12.dp)),
+        scale = CardDefaults.scale(focusedScale = 1.015f),
+        border = CardDefaults.border(
+            border = Border(BorderStroke(0.5.dp, Color(0x18FFFFFF)), shape = RoundedCornerShape(12.dp)),
+            focusedBorder = Border(BorderStroke(2.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(12.dp))
+        ),
+        colors = CardDefaults.colors(
+            containerColor = Color(0x1CFFFFFF),
+            focusedContainerColor = Color(0x30FFFFFF)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                Text(label, color = ArgusColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                if (previewText != null) {
+                    Text(
+                        text = previewText,
+                        color = ArgusColors.TextSecondary.copy(alpha = 0.85f),
+                        fontSize = previewFontSize,
+                        maxLines = 1
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (focused) ArgusColors.AccentAmber else Color(0x2AFFFFFF))
+                    .padding(horizontal = 11.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = "‹",
+                    color = if (focused) Color(0xFF0A0B0D) else ArgusColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = value,
+                    color = if (focused) Color(0xFF0A0B0D) else ArgusColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "›",
+                    color = if (focused) Color(0xFF0A0B0D) else ArgusColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
 }
 
 private fun formatClock(): String = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())

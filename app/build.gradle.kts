@@ -13,8 +13,8 @@ android {
         applicationId = "app.argus.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.6.0"
+        versionCode = 21
+        versionName = "1.4.0"
 
         ndk {
             // Tuned for 32-bit Android TV projectors (e.g. Portronics Beem 470).
@@ -80,6 +80,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+    // Software audio decoding (AC3 / E-AC3 / DTS / TrueHD / FLAC / Opus) for H713 projectors
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
 
     // Memory-capped image loading for 1 GB RAM projectors
     implementation("io.coil-kt:coil-compose:2.7.0")

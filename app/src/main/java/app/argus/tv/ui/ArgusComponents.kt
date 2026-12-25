@@ -132,8 +132,10 @@ fun ArgusBrand(modifier: Modifier = Modifier) {
 fun ArgusTopBar(
     activeTab: ArgusTab,
     clockText: String,
+    weatherText: String = "",
     isOnline: Boolean,
     onSelectTab: (ArgusTab) -> Unit,
+    onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -188,6 +190,21 @@ fun ArgusTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (weatherText.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0x20FFFFFF))
+                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = weatherText,
+                        color = ArgusColors.AccentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(8.dp)
@@ -201,6 +218,30 @@ fun ArgusTopBar(
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 0.5.sp
             )
+            Card(
+                onClick = onOpenSettings,
+                shape = CardDefaults.shape(CircleShape),
+                scale = CardDefaults.scale(focusedScale = 1.12f),
+                border = CardDefaults.border(
+                    border = Border(BorderStroke(0.5.dp, ArgusColors.GlassBorder), shape = CircleShape),
+                    focusedBorder = Border(BorderStroke(1.5.dp, ArgusColors.AccentAmber), shape = CircleShape)
+                ),
+                colors = CardDefaults.colors(
+                    containerColor = Color(0x22FFFFFF),
+                    focusedContainerColor = Color(0x45FFFFFF)
+                )
+            ) {
+                Box(
+                    modifier = Modifier.size(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "⚙",
+                        color = ArgusColors.TextPrimary,
+                        fontSize = 14.5.sp
+                    )
+                }
+            }
         }
     }
 }
@@ -501,6 +542,10 @@ fun QrRemoteModal(
     qrBitmap: Bitmap?,
     onClose: () -> Unit
 ) {
+    val closeRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { closeRequester.requestFocus() }
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -528,6 +573,7 @@ fun QrRemoteModal(
                     )
                     Button(
                         onClick = onClose,
+                        modifier = Modifier.focusRequester(closeRequester),
                         colors = ButtonDefaults.colors(
                             containerColor = ArgusColors.FocusWhite,
                             contentColor = Color(0xFF0A0B0D),
@@ -605,6 +651,7 @@ fun QrRemoteModal(
 private enum class StreamFilter(val label: String) {
     ALL("All"),
     DIRECT("Direct"),
+    HINDI("Hindi"),
     HD1080("1080p"),
     UHD4K("4K")
 }
@@ -624,6 +671,10 @@ fun ArgusDetailModal(
     onSelectEpisode: (app.argus.tv.data.EpisodeItem) -> Unit = {},
     onFindStreams: () -> Unit,
     onPlayStream: (ResolvedStream) -> Unit,
+    onVoteStream: (ResolvedStream, Boolean) -> Unit = { _, _ -> },
+    onSendToNuvio: (ResolvedStream) -> Unit = {},
+    isWatchlisted: Boolean = false,
+    onToggleWatchlist: () -> Unit = {},
     onOpenQrSetup: () -> Unit,
     onOpenTrailer: () -> Unit,
     onClose: () -> Unit
@@ -647,6 +698,10 @@ fun ArgusDetailModal(
         when (streamFilter) {
             StreamFilter.ALL -> streams
             StreamFilter.DIRECT -> streams.filter { it.isDirect }
+            StreamFilter.HINDI -> streams.filter {
+                val hay = "${it.title} ${it.description} ${it.addonName}".lowercase()
+                hay.contains("hindi") || hay.contains("hin") || hay.contains("dual audio") || hay.contains("multi audio")
+            }
             StreamFilter.HD1080 -> streams.filter {
                 it.quality.contains("1080", ignoreCase = true) ||
                     it.description.contains("1080", ignoreCase = true)
@@ -884,6 +939,19 @@ fun ArgusDetailModal(
                         shape = ButtonDefaults.shape(RoundedCornerShape(10.dp))
                     ) {
                         Text("Trailer", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Button(
+                        onClick = onToggleWatchlist,
+                        colors = ButtonDefaults.colors(
+                            containerColor = if (isWatchlisted) ArgusColors.DirectGreen else Color(0x28FFFFFF),
+                            contentColor = if (isWatchlisted) Color(0xFF06281C) else ArgusColors.TextPrimary,
+                            focusedContainerColor = ArgusColors.AccentAmber,
+                            focusedContentColor = Color(0xFF0A0B0D)
+                        ),
+                        shape = ButtonDefaults.shape(RoundedCornerShape(10.dp))
+                    ) {
+                        Text(if (isWatchlisted) "✓ Saved" else "+ List", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
 
                     Button(
@@ -1130,6 +1198,45 @@ fun ArgusDetailModal(
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                        }
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (stream.codecTag.isNotBlank()) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(Color(0x28FFFFFF))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                ) {
+                                                    Text(stream.codecTag, color = ArgusColors.TextSecondary, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.weight(1f))
+                                            Card(
+                                                onClick = { onVoteStream(stream, true) },
+                                                shape = CardDefaults.shape(RoundedCornerShape(5.dp)),
+                                                colors = CardDefaults.colors(containerColor = Color(0x2234D399), focusedContainerColor = ArgusColors.DirectGreen)
+                                            ) {
+                                                Text("▲ Trust", color = ArgusColors.DirectGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                            }
+                                            Card(
+                                                onClick = { onVoteStream(stream, false) },
+                                                shape = CardDefaults.shape(RoundedCornerShape(5.dp)),
+                                                colors = CardDefaults.colors(containerColor = Color(0x22F87171), focusedContainerColor = Color(0xFFF87171))
+                                            ) {
+                                                Text("▼ Hide", color = Color(0xFFFCA5A5), fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                            }
+                                            if (!stream.isDirect && !stream.infoHash.isNullOrBlank()) {
+                                                Card(
+                                                    onClick = { onSendToNuvio(stream) },
+                                                    shape = CardDefaults.shape(RoundedCornerShape(5.dp)),
+                                                    colors = CardDefaults.colors(containerColor = Color(0x33E8A95C), focusedContainerColor = ArgusColors.AccentAmber)
+                                                ) {
+                                                    Text("Nuvio", color = ArgusColors.AccentAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -98,7 +98,7 @@ class AddonRepo(private val context: Context) {
 
     companion object {
         private const val MAX_CONCURRENT = 6
-        private const val ADDON_TIMEOUT_MS = 3000
+        private const val DEFAULT_ADDON_TIMEOUT_MS = 5500
         private const val PROBE_TIMEOUT_MS = 2000
         private const val MAX_FAIL_STREAK = 3
         private const val COOLDOWN_MS = 6L * 60L * 60L * 1000L // 6 hours
@@ -200,7 +200,9 @@ class AddonRepo(private val context: Context) {
     }
 
     private suspend fun persistReputation() {
-        val trimmed = reputationCache.entries.take(120)
+        val trimmed = reputationCache.entries
+            .sortedByDescending { (k, v) -> (if (v > 0) 10_000 else 0) + kotlin.math.abs(v) + (if (k.startsWith("h:")) 500 else 0) }
+            .take(120)
         val obj = JSONObject()
         for ((k, v) in trimmed) obj.put(k, v)
         context.addonDataStore.edit { it[Keys.STREAM_REP_JSON] = obj.toString() }
@@ -392,6 +394,8 @@ class AddonRepo(private val context: Context) {
         val collected = LinkedHashMap<String, ResolvedStream>()
         val collectMutex = Mutex()
         val updatedStats = ConcurrentHashMap<String, InstalledAddon>()
+        val startedAtMs = System.currentTimeMillis()
+        // Keep progressive display instant while letting smooth slower hosts (PixelDrain/HubCloud) finish
 
         coroutineScope {
             val jobs = candidates.map { addon ->
@@ -422,8 +426,7 @@ class AddonRepo(private val context: Context) {
                                             collected[k] = s
                                         }
                                     }
-                                    val ranked = finalizeStreams(collected.values)
-                                    ranked
+                                    finalizeStreams(collected.values)
                                 }
                                 send(snapshot)
                             }
@@ -482,7 +485,10 @@ class AddonRepo(private val context: Context) {
 
     private fun fetchAddonStreams(addon: InstalledAddon, type: String, id: String): List<ResolvedStream> {
         val url = "${addon.baseUrl}/stream/$type/$id.json"
-        val raw = httpGet(url, timeoutMs = ADDON_TIMEOUT_MS)
+        val timeoutMs = PlayerPrefs.getAddonTimeoutMs(context)
+        val boostTrusted = PlayerPrefs.getBoostTrustedHosts(context)
+        val prefAudio = PlayerPrefs.getPreferredAudio(context)
+        val raw = httpGet(url, timeoutMs = timeoutMs)
         val arr = JSONObject(raw).optJSONArray("streams") ?: return emptyList()
         val list = ArrayList<ResolvedStream>(minOf(arr.length(), 12))
         val isSeries = type.equals("series", ignoreCase = true)
@@ -517,16 +523,28 @@ class AddonRepo(private val context: Context) {
             val isRemux = "remux" in lower
             val isCam = Regex("""\b(cam|hdcam|ts|hdts|telesync|scr|dvdscr)\b""").containsMatchIn(lower)
             val isDv = Regex("""\b(dv|dovi|dolby[\s._-]?vision)\b""").containsMatchIn(lower)
-            val isHeavyAudio = Regex("""\b(truehd|dts[\s._-]?hd|dts-x)\b""").containsMatchIn(lower)
+            val isHdr = Regex("""\b(hdr10\+|hdr10|hdr|hlg|10[\s._-]?bit|hi10p)\b""").containsMatchIn(lower)
+            val isHeavyAudio = Regex("""\b(truehd|dts[\s._-]?hd|dts-x|dts)\b""").containsMatchIn(lower)
+            val isSurroundAudio = Regex("""\b(ddp|eac3|e-ac-3|ac3|dd5\.1)\b""").containsMatchIn(lower)
+            val isNativeSafeAudio = Regex("""\b(aac|mp3|opus|flac|vorbis)\b""").containsMatchIn(lower)
             val isAv1 = Regex("""\bav1\b""").containsMatchIn(lower)
             val isX264 = Regex("""\b(x264|h\.?264|avc)\b""").containsMatchIn(lower)
             val isHevc = Regex("""\b(x265|h\.?265|hevc)\b""").containsMatchIn(lower)
             val isWebSource = Regex("""\b(web[\s._-]?dl|webrip)\b""").containsMatchIn(lower)
+            val isBluRay = Regex("""\b(bluray|blu-ray|bdrip|brrip)\b""").containsMatchIn(lower)
+            val isHindi = Regex("""\b(hindi|hin|dual[\s._-]?audio|multi[\s._-]?audio)\b""").containsMatchIn(lower)
+            val urlLower = directUrl.orEmpty().lowercase()
+            val isTrustedHost = boostTrusted && (
+                "pixeldrain" in urlLower || "hubcloud" in urlLower || "gofile" in urlLower ||
+                "gdflix" in urlLower || "workers.dev" in urlLower || "r2.dev" in urlLower ||
+                "pixeldrain" in lower || "hubcloud" in lower || "gofile" in lower
+            )
 
             val codecTag = when {
                 isRemux -> "REMUX"
                 isCam -> "CAM"
                 isDv -> "DV"
+                isHdr -> "HDR"
                 isAv1 -> "AV1"
                 isX264 -> "x264"
                 isHevc -> "HEVC"
@@ -537,30 +555,40 @@ class AddonRepo(private val context: Context) {
             var score = 0
             score += if (isDirect) 40 else -25
             score += when (quality) {
-                "1080p" -> 22
-                "720p" -> 15
-                "4K" -> if (sizeMb == null || sizeMb <= 6144.0) 10 else -5
-                "HD" -> 12
-                else -> 6
+                "1080p" -> 24
+                "720p" -> 14
+                "4K" -> if (sizeMb == null || sizeMb <= 6144.0) 8 else -8
+                "HD" -> 11
+                else -> 5
             }
             if (sizeMb != null) {
-                val maxSweetMb = if (isSeries) 1228.0 else 3584.0
-                val minSweetMb = if (isSeries) 180.0 else 750.0
+                val maxSweetMb = if (isSeries) 1300.0 else 4096.0
+                val minSweetMb = if (isSeries) 350.0 else 1536.0
+                val floorMb = if (isSeries) 140.0 else 550.0
                 score += when {
-                    sizeMb in minSweetMb..maxSweetMb -> 20
+                    sizeMb in minSweetMb..maxSweetMb -> 22
                     sizeMb in (maxSweetMb + 0.1)..6144.0 -> 12
-                    sizeMb < minSweetMb -> 4
-                    sizeMb in 6144.1..12288.0 -> -15
+                    sizeMb >= floorMb && sizeMb < minSweetMb -> 8
+                    sizeMb < floorMb -> -10
+                    sizeMb in 6144.1..12288.0 -> -18
                     else -> -45
                 }
             } else {
                 score += 6
             }
-            if (isX264 || isWebSource) score += 8
-            else if (isHevc && !isDv) score += 4
+            if (isBluRay) score += 10
+            else if (isWebSource) score += 8
+            if (isX264) score += 6
+            else if (isHevc && !isDv && !isHdr) score += 4
+            if (isNativeSafeAudio && !isHeavyAudio) score += 10
+            else if (isSurroundAudio && !isHeavyAudio) score -= 6
             if (isRemux) score -= 45
-            if (isDv || isHeavyAudio || isAv1) score -= 18
+            if (isHdr) score -= 20
+            if (isDv || isAv1) score -= 18
+            if (isHeavyAudio) score -= 20
             if (isCam) score -= 35
+            if (isTrustedHost) score += 18
+            if (prefAudio == "hi" && isHindi) score += 16
             if (addon.avgLatencyMs in 1L..600L) score += 6
 
             // Apply learned working/dead reputation
@@ -715,7 +743,7 @@ class AddonRepo(private val context: Context) {
             readTimeout = timeoutMs
             requestMethod = "GET"
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "ArgusTV/0.3.1")
+            setRequestProperty("User-Agent", "ArgusTV/1.1.0")
         }
         return try {
             if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
@@ -733,7 +761,7 @@ class AddonRepo(private val context: Context) {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "ArgusTV/0.3.1")
+            setRequestProperty("User-Agent", "ArgusTV/1.1.0")
         }
         return try {
             OutputStreamWriter(conn.outputStream).use { it.write(jsonBody) }

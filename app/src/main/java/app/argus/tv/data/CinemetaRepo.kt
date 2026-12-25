@@ -70,6 +70,18 @@ object CinemetaRepo {
     suspend fun getTrendingSeries(forceRefresh: Boolean = false): List<MediaItem> =
         fetchCatalog("series", "top", forceRefresh)
 
+    suspend fun getCatalogByGenre(type: String, genre: String): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val key = "$type:genre:$genre"
+            catalogCache[key]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+            val enc = URLEncoder.encode(genre, "UTF-8").replace("+", "%20")
+            val raw = runCatching { fetchUrl("$BASE_CATALOG/$type/top/genre=$enc.json") }.getOrNull()
+                ?: return@withContext emptyList()
+            val items = parseMetas(raw, type).take(16)
+            if (items.isNotEmpty()) catalogCache[key] = items
+            items
+        }
+
     suspend fun search(query: String): List<MediaItem> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.isEmpty() || AdultContentFilter.isAdultText(clean)) return@withContext emptyList()

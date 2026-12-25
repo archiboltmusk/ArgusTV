@@ -1,6 +1,11 @@
 package app.argus.tv.ui
 
+import android.content.Intent
 import android.graphics.Color
+import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
+import android.net.Uri
+import org.json.JSONObject
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -26,13 +31,19 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import app.argus.tv.data.AddonRepo
+import app.argus.tv.data.PlayerPrefs
 import app.argus.tv.data.WatchHistoryStore
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -59,6 +70,8 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_QUALITY_LABEL = "extra_quality_label"
         const val EXTRA_STREAM_LABELS = "extra_stream_labels"
         const val EXTRA_IS_SERIES = "extra_is_series"
+        const val EXTRA_MEDIA_ID = "extra_media_id"
+        const val EXTRA_MEDIA_TYPE = "extra_media_type"
 
         private const val STALL_TIMEOUT_MS = 8_000L
         private const val VERIFY_PLAY_MS = 15_000L
@@ -66,6 +79,29 @@ class PlayerActivity : ComponentActivity() {
         private const val PROGRESS_TICK_MS = 500L
         private const val SKIP_INTRO_JUMP_MS = 85_000L
         private const val SKIP_INTRO_WINDOW_MS = 180_000L
+        @Volatile private var activeRef: java.lang.ref.WeakReference<PlayerActivity>? = null
+
+        fun dispatchRemoteAction(action: String): Boolean {
+            val act = activeRef?.get() ?: return false
+            act.runOnUiThread {
+                val exo = act.player ?: return@runOnUiThread
+                when (action) {
+                    "playpause" -> { act.togglePlayPause(); act.setHudVisible(true) }
+                    "rw10" -> {
+                        exo.seekTo((exo.currentPosition - 10_000L).coerceAtLeast(0L))
+                        act.showFlash("−10s")
+                    }
+                    "ff10" -> {
+                        exo.seekTo((exo.currentPosition + 10_000L).coerceAtMost(exo.duration.coerceAtLeast(0L)))
+                        act.showFlash("+10s")
+                    }
+                    "aspect" -> act.cycleAspectRatio()
+                    "back" -> act.finish()
+                    "home" -> act.finish()
+                }
+            }
+            return true
+        }
         private val SPEED_STEPS = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f)
         private val ASPECT_MODES = intArrayOf(
             AspectRatioFrameLayout.RESIZE_MODE_FIT,
@@ -73,8 +109,33 @@ class PlayerActivity : ComponentActivity() {
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM
         )
         private val ASPECT_LABELS = arrayOf("Fit", "Fill", "Zoom")
+        fun seekToRemote(posMs: Long): Boolean {
+            val act = activeRef?.get() ?: return false
+            act.runOnUiThread {
+                val exo = act.player ?: return@runOnUiThread
+                val target = posMs.coerceIn(0L, exo.duration.coerceAtLeast(0L))
+                exo.seekTo(target)
+                act.showFlash("Seek ${act.formatMs(target)}")
+            }
+            return true
+        }
+        fun getPlaybackStatusJson(): String {
+            val act = activeRef?.get() ?: return """{"active":false}"""
+            return runCatching {
+                val exo = act.player ?: return """{"active":false}"""
+                JSONObject()
+                    .put("active", true)
+                    .put("playing", exo.isPlaying)
+                    .put("title", act.mediaTitle)
+                    .put("posMs", exo.currentPosition.coerceAtLeast(0L))
+                    .put("durMs", exo.duration.coerceAtLeast(0L))
+                    .put("quality", act.currentQualityLabel)
+                    .toString()
+            }.getOrDefault("""{"active":false}""")
+        }
         private val SUB_SIZES = floatArrayOf(18f, 22f, 28f)
         private val SUB_SIZE_LABELS = arrayOf("Small", "Medium", "Large")
+        val EQ_PRESET_LABELS = arrayOf("Flat", "Vocal", "Bass", "Cinema", "Night")
     }
 
     private var player: ExoPlayer? = null
@@ -119,10 +180,24 @@ class PlayerActivity : ComponentActivity() {
     private var aspectIndex: Int = 0 // Fit
     private var subSizeIndex: Int = 1 // Medium (22sp)
     private var isSeriesEpisode: Boolean = false
+    private var mediaId: String = ""
+    private var mediaType: String = "movie"
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var equalizer: Equalizer? = null
+    private var dialogueBoostLevel: Int = 0
+    private var eqPresetIndex: Int = 1
     private var introSkipped: Boolean = false
     private var hudVisible: Boolean = false
     private var pickerVisible: Boolean = false
     private var isScrubbing: Boolean = false
+    private var pendingSeekMs: Long = -1L
+    private val commitSeekRunnable = Runnable {
+        val target = pendingSeekMs
+        pendingSeekMs = -1L
+        if (target >= 0L) {
+            player?.seekTo(target)
+        }
+    }
 
     private val stallRunnable = Runnable {
         if (player?.playbackState == Player.STATE_BUFFERING) {
@@ -161,10 +236,14 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeRef = java.lang.ref.WeakReference(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         historyStore = WatchHistoryStore(applicationContext)
         addonRepo = AddonRepo(applicationContext)
+        subSizeIndex = PlayerPrefs.getSubSizeIndex(this).coerceIn(0, SUB_SIZES.lastIndex)
+        aspectIndex = PlayerPrefs.getAspectIndex(this).coerceIn(0, ASPECT_MODES.lastIndex)
+        speedIndex = PlayerPrefs.getSpeedIndex(this).coerceIn(0, SPEED_STEPS.lastIndex)
         mediaTitle = intent.getStringExtra(EXTRA_TITLE) ?: "Movie"
         val primaryUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
         val extras = intent.getStringArrayListExtra(EXTRA_FALLBACK_URLS).orEmpty()
@@ -172,6 +251,10 @@ class PlayerActivity : ComponentActivity() {
         currentAddonName = intent.getStringExtra(EXTRA_ADDON_NAME).orEmpty()
         currentQualityLabel = intent.getStringExtra(EXTRA_QUALITY_LABEL).orEmpty()
         isSeriesEpisode = intent.getBooleanExtra(EXTRA_IS_SERIES, false)
+        mediaId = intent.getStringExtra(EXTRA_MEDIA_ID).orEmpty()
+        mediaType = intent.getStringExtra(EXTRA_MEDIA_TYPE).orEmpty().ifBlank { if (isSeriesEpisode) "series" else "movie" }
+        dialogueBoostLevel = PlayerPrefs.getDialogueBoostLevel(this)
+        eqPresetIndex = PlayerPrefs.getEqPreset(this)
 
         val urls = mutableListOf<String>()
         val labels = mutableListOf<String>()
@@ -272,12 +355,39 @@ class PlayerActivity : ComponentActivity() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(8_000, 25_000, 1_500, 3_000)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        val exo = ExoPlayer.Builder(this)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(15_000)
+            .setUserAgent("ArgusTV/1.4.0")
+
+        val exo = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
             .build()
             .apply {
+                playbackParameters = PlaybackParameters(SPEED_STEPS[speedIndex])
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                val prefLang = PlayerPrefs.getPreferredAudio(this@PlayerActivity)
+                val tsBuilder = trackSelectionParameters
+                    .buildUpon()
+                    .setMaxVideoSize(1920, 1080)
+                when (prefLang) {
+                    "hi" -> tsBuilder.setPreferredAudioLanguages("hi", "en")
+                    "en" -> tsBuilder.setPreferredAudioLanguages("en", "hi")
+                    else -> {}
+                }
+                trackSelectionParameters = tsBuilder.build()
+                btnAspect.text = ASPECT_LABELS[aspectIndex]
+                btnSpeed.text = "${SPEED_STEPS[speedIndex]}×"
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         when (playbackState) {
@@ -288,7 +398,11 @@ class PlayerActivity : ComponentActivity() {
                             }
                             Player.STATE_READY -> {
                                 bufferingSpinner.visibility = View.GONE
+                                applyLoudnessBoost(audioSessionId)
+                                applyEqualizerPreset(audioSessionId)
                                 handler.removeCallbacks(stallRunnable)
+                                val seekTag = if (isCurrentMediaItemSeekable) "" else " · Non-seekable"
+                                sourceBadge.text = "Source ${currentIndex + 1}/${candidateUrls.size}$seekTag"
                                 updatePlayPauseLabel()
                                 updateProgressUi()
                                 if (!verifiedCurrent) {
@@ -307,6 +421,13 @@ class PlayerActivity : ComponentActivity() {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         updatePlayPauseLabel()
                         if (isPlaying && hudVisible) scheduleHudHide()
+                    }
+
+                    override fun onTracksChanged(tracks: Tracks) {
+                        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+                        if (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported }) {
+                            showFlash("No supported audio — open Sources › VLC")
+                        }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -498,11 +619,36 @@ class PlayerActivity : ComponentActivity() {
         val groups = exo.currentTracks.groups.filter { it.type == trackType }
         val entries = mutableListOf<Pair<String, () -> Unit>>()
 
+        if (trackType == C.TRACK_TYPE_AUDIO) {
+            val boostLabels = listOf("Off", "Dialogue (+6 dB)", "Night Mode (+10 dB)")
+            boostLabels.forEachIndexed { idx, label ->
+                val mark = if (idx == dialogueBoostLevel) "✓ " else ""
+                entries.add("${mark}Sound: $label" to {
+                    dialogueBoostLevel = idx
+                    PlayerPrefs.setDialogueBoostLevel(this, idx)
+                    applyLoudnessBoost(exo.audioSessionId)
+                    showFlash("Sound: $label")
+                    closePicker()
+                })
+            }
+            EQ_PRESET_LABELS.forEachIndexed { idx, label ->
+                val mark = if (idx == eqPresetIndex) "✓ " else ""
+                entries.add("${mark}EQ: $label" to {
+                    eqPresetIndex = idx
+                    PlayerPrefs.setEqPreset(this, idx)
+                    applyEqualizerPreset(exo.audioSessionId)
+                    showFlash("EQ: $label")
+                    closePicker()
+                })
+            }
+        }
+
         if (trackType == C.TRACK_TYPE_TEXT) {
             SUB_SIZE_LABELS.forEachIndexed { idx, label ->
                 val mark = if (idx == subSizeIndex) "✓ " else ""
                 entries.add("${mark}Text Size: $label (${SUB_SIZES[idx].toInt()}sp)" to {
                     subSizeIndex = idx
+                    PlayerPrefs.setSubSizeIndex(this, idx)
                     playerView.subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, SUB_SIZES[idx])
                     showFlash("Subtitles: $label")
                     closePicker()
@@ -524,7 +670,17 @@ class PlayerActivity : ComponentActivity() {
                 val lang = fmt.language?.let { Locale(it).displayLanguage }?.takeIf { it.isNotBlank() }
                 val rawLabel = fmt.label?.takeIf { it.isNotBlank() }
                 val selectedMark = if (group.isTrackSelected(tIdx)) "✓ " else ""
-                val display = selectedMark + (listOfNotNull(rawLabel, lang).joinToString(" · ").ifBlank { "Track ${gIdx + 1}.${tIdx + 1}" })
+                val codecInfo = if (trackType == C.TRACK_TYPE_AUDIO) {
+                    val shortCodec = fmt.sampleMimeType?.substringAfter("/")?.uppercase()
+                        ?.replace("EAC3-JOC", "DDP+")
+                        ?.replace("EAC3", "EAC3")
+                        ?.replace("MP4A-LATM", "AAC")
+                        ?.replace("MPEG", "MP3")
+                    val ch = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else null
+                    listOfNotNull(shortCodec, ch).joinToString(" ").takeIf { it.isNotBlank() }
+                } else null
+                val supportWarn = if (trackType == C.TRACK_TYPE_AUDIO && !group.isTrackSupported(tIdx)) " (Unsupported)" else ""
+                val display = selectedMark + (listOfNotNull(rawLabel, lang, codecInfo).joinToString(" · ").ifBlank { "Track ${gIdx + 1}.${tIdx + 1}" }) + supportWarn
                 entries.add(display to {
                     exo.trackSelectionParameters = exo.trackSelectionParameters
                         .buildUpon()
@@ -571,6 +727,11 @@ class PlayerActivity : ComponentActivity() {
             if (idx == currentIndex) activeRow = row
             pickerList.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(8) })
         }
+        val vlcRow = makePickerRow("Open Current Stream in VLC (Fallback)") {
+            closePicker()
+            openInVlc(currentUrl, mediaTitle)
+        }
+        pickerList.addView(vlcRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
         pickerVisible = true
         handler.removeCallbacks(hideHudRunnable)
         pickerOverlay.visibility = View.VISIBLE
@@ -596,6 +757,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun cycleAspectRatio() {
         aspectIndex = (aspectIndex + 1) % ASPECT_MODES.size
+        PlayerPrefs.setAspectIndex(this, aspectIndex)
         playerView.resizeMode = ASPECT_MODES[aspectIndex]
         val label = ASPECT_LABELS[aspectIndex]
         btnAspect.text = label
@@ -712,6 +874,7 @@ class PlayerActivity : ComponentActivity() {
     private fun cycleSpeed() {
         val exo = player ?: return
         speedIndex = (speedIndex + 1) % SPEED_STEPS.size
+        PlayerPrefs.setSpeedIndex(this, speedIndex)
         val spd = SPEED_STEPS[speedIndex]
         exo.playbackParameters = PlaybackParameters(spd)
         val txt = "${spd}×"
@@ -764,6 +927,23 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun scheduleDebouncedSeek(deltaMs: Long) {
+        val exo = player ?: return
+        val dur = exo.duration.coerceAtLeast(0L)
+        val base = if (pendingSeekMs >= 0L) pendingSeekMs else exo.currentPosition
+        val next = (base + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
+        pendingSeekMs = next
+        elapsedView.text = formatMs(next)
+        if (dur > 0L) {
+            durationView.text = "-${formatMs((dur - next).coerceAtLeast(0L))}"
+            seekBar.progress = ((next * 1000L) / dur).toInt().coerceIn(0, 1000)
+        }
+        val sign = if (deltaMs >= 0L) "+" else "−"
+        showFlash("$sign${kotlin.math.abs(deltaMs) / 1000L}s  (${formatMs(next)})")
+        handler.removeCallbacks(commitSeekRunnable)
+        handler.postDelayed(commitSeekRunnable, 380L)
+    }
+
     private fun showFlash(msg: String) {
         flashBadge.text = msg
         flashBadge.visibility = View.VISIBLE
@@ -793,13 +973,13 @@ class PlayerActivity : ComponentActivity() {
         if (!hudVisible) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    exo.seekTo((exo.currentPosition + 10_000L).coerceAtMost(exo.duration.coerceAtLeast(0L)))
-                    showFlash("+10s")
+                    val step = if ((event?.repeatCount ?: 0) > 0) 30_000L else 10_000L
+                    scheduleDebouncedSeek(step)
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    exo.seekTo((exo.currentPosition - 10_000L).coerceAtLeast(0L))
-                    showFlash("−10s")
+                    val step = if ((event?.repeatCount ?: 0) > 0) -30_000L else -10_000L
+                    scheduleDebouncedSeek(step)
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
@@ -818,6 +998,13 @@ class PlayerActivity : ComponentActivity() {
                 else -> super.onKeyDown(keyCode, event)
             }
         } else {
+            if (currentFocus === seekBar && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                val mag = if ((event?.repeatCount ?: 0) > 0) 30_000L else 10_000L
+                val delta = if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) mag else -mag
+                scheduleDebouncedSeek(delta)
+                scheduleHudHide()
+                return true
+            }
             scheduleHudHide()
             return super.onKeyDown(keyCode, event)
         }
@@ -833,8 +1020,13 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (activeRef?.get() === this) activeRef = null
         handler.removeCallbacksAndMessages(null)
         saveCurrentProgress()
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
+        runCatching { equalizer?.release() }
+        equalizer = null
         player?.release()
         player = null
         super.onDestroy()
@@ -857,6 +1049,62 @@ class PlayerActivity : ComponentActivity() {
         val s = totalSec % 60L
         return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%d:%02d", m, s)
+    }
+
+    private fun applyLoudnessBoost(sessionId: Int) {
+        if (sessionId <= 0) return
+        runCatching {
+            val le = loudnessEnhancer ?: LoudnessEnhancer(sessionId).also { loudnessEnhancer = it }
+            when (dialogueBoostLevel) {
+                1 -> { le.setTargetGain(600); le.enabled = true }
+                2 -> { le.setTargetGain(1000); le.enabled = true }
+                else -> { le.setTargetGain(0); le.enabled = false }
+            }
+        }
+    }
+
+    private fun applyEqualizerPreset(sessionId: Int) {
+        if (sessionId <= 0) return
+        runCatching {
+            val eq = equalizer ?: Equalizer(0, sessionId).also { equalizer = it }
+            val bands = eq.numberOfBands.toInt()
+            if (bands <= 0) return
+            val range = eq.bandLevelRange
+            val minLv = range[0].toInt()
+            val maxLv = range[1].toInt()
+            val targets = when (eqPresetIndex) {
+                1 -> floatArrayOf(-0.1f, 0.25f, 0.45f, 0.35f, 0.1f)
+                2 -> floatArrayOf(0.55f, 0.30f, 0.0f, 0.10f, 0.15f)
+                3 -> floatArrayOf(0.40f, 0.15f, 0.20f, 0.25f, 0.35f)
+                4 -> floatArrayOf(-0.35f, 0.15f, 0.35f, 0.20f, -0.25f)
+                else -> floatArrayOf(0f, 0f, 0f, 0f, 0f)
+            }
+            for (b in 0 until bands) {
+                val frac = targets[b.coerceAtMost(targets.lastIndex)]
+                val level = (frac * (maxLv - minLv) / 2f).toInt().coerceIn(minLv, maxLv).toShort()
+                eq.setBandLevel(b.toShort(), level)
+            }
+            eq.enabled = eqPresetIndex != 0
+        }
+    }
+
+    private fun openInVlc(url: String, title: String) {
+        if (url.isBlank()) return
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(url), "video/*")
+            setPackage("org.videolan.vlc")
+            putExtra("title", title)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching { startActivity(intent); true }.getOrDefault(false)
+        if (!opened) {
+            val generic = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(url), "video/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val ok = runCatching { startActivity(generic); true }.getOrDefault(false)
+            if (!ok) showFlash("VLC not found on projector")
+        }
     }
 
     private fun dp(value: Int): Int =
