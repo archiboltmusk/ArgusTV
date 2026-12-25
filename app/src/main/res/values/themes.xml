@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ArgusTV" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF06070B</item>
+        <item name="android:colorBackground">#FF06070B</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+    </style>
+
+    <style name="Theme.ArgusTV.Player" parent="Theme.ArgusTV">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:keepScreenOn">true</item>
+    </style>
+</resources>
