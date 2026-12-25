@@ -145,7 +145,7 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
 @Composable
 private fun ContinueWatchingHero(
     lastWatched: LastWatched?,
-    onPlay: (LastWatched) -> VoidUnit,
+    onPlay: (LastWatched) -> Unit,
     onOpenNuvio: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -216,8 +216,6 @@ private fun ContinueWatchingHero(
         }
     }
 }
-
-private typealias VoidUnit = (LastWatched) -> Unit
 
 @Composable
 private fun TvAppCard(app: InstalledTvApp, onClick: () -> Unit) {
