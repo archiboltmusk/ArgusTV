@@ -120,7 +120,7 @@ private enum class AddonFilter(val label: String) {
 }
 
 @Composable
-fun HomeScreen(historyStore: WatchHistoryStore) {
+fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val addonRepo = remember { AddonRepo(context.applicationContext) }
@@ -536,6 +536,20 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         }
     }
 
+    LaunchedEffect(homeResetToken) {
+        if (homeResetToken > 0) {
+            showArgusSettings = false
+            showCalibration = false
+            showAmbient = false
+            showQrModal = false
+            streamJob?.cancel()
+            isLoadingStreams = false
+            selectedEpisode = null
+            selectedItem = null
+            activeTab = ArgusTab.HOME
+        }
+    }
+
     BackHandler(enabled = showArgusSettings || showCalibration || showAmbient || showQrModal || selectedItem != null || activeTab != ArgusTab.HOME) {
         when {
             showArgusSettings -> showArgusSettings = false
@@ -558,6 +572,19 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
             .onPreviewKeyEvent {
                 if (it.type == KeyEventType.KeyDown) {
                     lastInteractionMs = System.currentTimeMillis()
+                    if (it.key == Key.Menu) {
+                        when {
+                            showQrModal -> showQrModal = false
+                            showCalibration -> showCalibration = false
+                            showAmbient -> showAmbient = false
+                            else -> showArgusSettings = !showArgusSettings
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    if (it.key == Key.TvInput) {
+                        AppLauncherRepo.launch(context, "com.htc.luminaos")
+                        return@onPreviewKeyEvent true
+                    }
                 }
                 false
             }
@@ -1935,7 +1962,7 @@ private fun ArgusSettingsModal(
             ) {
                 Column {
                     Text("ArgusTV Settings", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.6.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
+                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.6.1", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
                 }
                 Button(
                     onClick = onClose,

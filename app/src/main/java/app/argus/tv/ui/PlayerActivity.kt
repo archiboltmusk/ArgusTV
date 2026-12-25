@@ -380,7 +380,7 @@ class PlayerActivity : ComponentActivity() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(15_000)
-            .setUserAgent("ArgusTV/1.6.0")
+            .setUserAgent("ArgusTV/1.6.1")
 
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
@@ -1025,7 +1025,18 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        if (pickerVisible) return super.onKeyDown(keyCode, event)
+        if (pickerVisible) {
+            if (keyCode == KeyEvent.KEYCODE_MENU) {
+                closePicker()
+                return true
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            setHudVisible(!hudVisible)
+            return true
+        }
 
         if (!hudVisible) {
             return when (keyCode) {
