@@ -7,13 +7,14 @@ plugins {
 android {
     namespace = "app.argus.tv"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "app.argus.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 11
+        versionName = "0.6.0"
 
         ndk {
             // Tuned for 32-bit Android TV projectors (e.g. Portronics Beem 470).
@@ -83,7 +84,10 @@ dependencies {
     // Memory-capped image loading for 1 GB RAM projectors
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Local persistence (Continue Watching + settings)
+    // Local persistence (Continue Watching + settings + addons)
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Lightweight pure-Java QR code generator (~200 KB, zero native libs)
+    implementation("com.google.zxing:core:3.5.3")
 }

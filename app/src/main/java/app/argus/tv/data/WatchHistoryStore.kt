@@ -21,8 +21,8 @@ data class LastWatched(
 }
 
 /**
- * Persists Continue Watching locally on the projector so family members can resume
- * movies with a single OK press and zero Mac dependency.
+ * Persists Continue Watching and recent searches locally on the projector so family
+ * members can resume movies or repeat searches with zero Mac dependency.
  */
 class WatchHistoryStore(private val context: Context) {
     private object Keys {
@@ -30,6 +30,7 @@ class WatchHistoryStore(private val context: Context) {
         val URL = stringPreferencesKey("last_url")
         val POSITION = longPreferencesKey("last_position_ms")
         val DURATION = longPreferencesKey("last_duration_ms")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
     }
 
     val lastWatchedFlow: Flow<LastWatched?> = context.watchHistoryDataStore.data.map { prefs ->
@@ -40,12 +41,47 @@ class WatchHistoryStore(private val context: Context) {
         LastWatched(title = title, url = url, positionMs = pos, durationMs = dur)
     }
 
+    val recentSearchesFlow: Flow<List<String>> = context.watchHistoryDataStore.data.map { prefs ->
+        val raw = prefs[Keys.RECENT_SEARCHES].orEmpty()
+        if (raw.isBlank()) emptyList() else raw.split("\u001F").filter { it.isNotBlank() }
+    }
+
     suspend fun saveProgress(title: String, url: String, positionMs: Long, durationMs: Long) {
+        if (url.isBlank()) return
+        // Ignore accidental opens/dead links under 10s so we never wipe a real in-progress movie
+        if (positionMs < 10_000L) return
         context.watchHistoryDataStore.edit { prefs ->
-            prefs[Keys.TITLE] = title
-            prefs[Keys.URL] = url
-            prefs[Keys.POSITION] = positionMs.coerceAtLeast(0L)
-            prefs[Keys.DURATION] = durationMs.coerceAtLeast(0L)
+            // Clear Continue Watching automatically if the movie is finished (>= 95%)
+            if (durationMs > 0L && positionMs >= (durationMs * 0.95).toLong()) {
+                prefs.remove(Keys.TITLE)
+                prefs.remove(Keys.URL)
+                prefs.remove(Keys.POSITION)
+                prefs.remove(Keys.DURATION)
+            } else {
+                prefs[Keys.TITLE] = title
+                prefs[Keys.URL] = url
+                prefs[Keys.POSITION] = positionMs.coerceAtLeast(0L)
+                prefs[Keys.DURATION] = durationMs.coerceAtLeast(0L)
+            }
+        }
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        context.watchHistoryDataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES]
+                .orEmpty()
+                .split("\u001F")
+                .filter { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
+            val updated = (listOf(clean) + current).take(8)
+            prefs[Keys.RECENT_SEARCHES] = updated.joinToString("\u001F")
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.watchHistoryDataStore.edit { prefs ->
+            prefs.remove(Keys.RECENT_SEARCHES)
         }
     }
 }

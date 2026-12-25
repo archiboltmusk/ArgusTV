@@ -36,7 +36,7 @@ object AppLauncherRepo {
 
         fun collect(category: String, isLeanback: Boolean) {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(category)
-            val resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            val resolved = pm.queryIntentActivities(intent, 0)
             for (ri in resolved) {
                 val pkg = ri.activityInfo.packageName
                 if (pkg == selfPkg || seen.containsKey(pkg)) continue
