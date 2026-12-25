@@ -85,6 +85,7 @@ enum class ArgusTab(val label: String) {
     HOME("Home"),
     MOVIES("Movies"),
     SERIES("Series"),
+    LIVE("Live"),
     SEARCH("Search"),
     ADDONS("Addons"),
     APPS("Apps")

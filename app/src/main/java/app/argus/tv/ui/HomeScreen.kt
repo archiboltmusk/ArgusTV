@@ -81,6 +81,8 @@ import androidx.tv.material3.Text
 import app.argus.tv.data.AddonRepo
 import app.argus.tv.data.AppLauncherRepo
 import app.argus.tv.data.BackupStore
+import app.argus.tv.data.IptvChannel
+import app.argus.tv.data.IptvRepo
 import app.argus.tv.data.JellyfinRepo
 import app.argus.tv.data.LocalMediaRepo
 import app.argus.tv.data.LocalVideoItem
@@ -134,6 +136,9 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
     var familyMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var jellyfinItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var localVideos by remember { mutableStateOf<List<LocalVideoItem>>(emptyList()) }
+    var iptvChannels by remember { mutableStateOf<List<IptvChannel>>(emptyList()) }
+    var iptvFavorites by remember { mutableStateOf(IptvRepo.getFavorites(context)) }
+    var bootAppPkg by remember { mutableStateOf(PlayerPrefs.getBootApp(context)) }
     var weatherInfo by remember { mutableStateOf<WeatherInfo?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var focusedHero by remember { mutableStateOf<MediaItem?>(null) }
@@ -371,6 +376,27 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                 jellyfinItems = emptyList()
                 showToast("Jellyfin disconnected")
             },
+            onSetIptvUrl = { url ->
+                IptvRepo.savePlaylistUrl(context, url)
+                scope.launch {
+                    iptvChannels = IptvRepo.loadChannels(context)
+                    activeTab = ArgusTab.LIVE
+                    showToast("Loaded ${iptvChannels.size} Live TV channels")
+                }
+            },
+            onSetIptvRaw = { raw ->
+                IptvRepo.saveRawM3u(context, raw)
+                scope.launch {
+                    iptvChannels = IptvRepo.loadChannels(context)
+                    activeTab = ArgusTab.LIVE
+                    showToast("Loaded ${iptvChannels.size} Live TV channels")
+                }
+            },
+            onClearIptv = {
+                IptvRepo.clearAll(context)
+                iptvChannels = emptyList()
+                showToast("IPTV playlist cleared")
+            },
             getLastCrash = { CrashLogHelper.readLastCrash(context) },
             onClearCrash = { CrashLogHelper.clearLastCrash(context) },
             onAddAddon = { url ->
@@ -446,6 +472,7 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
         launch { familyMovies = CinemetaRepo.getCatalogByGenre("movie", "Animation") }
         launch { localVideos = LocalMediaRepo.scanVideos() }
         launch { if (JellyfinRepo.getConfig(context).isConfigured) jellyfinItems = JellyfinRepo.fetchLibraryItems(context) }
+        launch { iptvChannels = IptvRepo.loadChannels(context) }
     }
 
     LaunchedEffect(weatherEnabled) {
@@ -639,6 +666,20 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                         isLoading = isLoading,
                         onFocusItem = { focusedHero = it },
                         onOpenDetail = openDetail
+                    )
+
+                    ArgusTab.LIVE -> LiveTabContent(
+                        channels = iptvChannels,
+                        favorites = iptvFavorites,
+                        qrUrl = qrUrl,
+                        onPlayChannel = { ch -> launchPlayer(context = context, title = ch.name, url = ch.url, startMs = 0L) },
+                        onToggleFavorite = { ch ->
+                            val added = IptvRepo.toggleFavorite(context, ch.url)
+                            iptvFavorites = IptvRepo.getFavorites(context)
+                            showToast(if (added) "Favorited ${ch.name}" else "Removed ${ch.name}")
+                        },
+                        onOpenPhoneQr = { showQrModal = true },
+                        onRefresh = { scope.launch { iptvChannels = IptvRepo.loadChannels(context); showToast("Refreshed ${iptvChannels.size} channels") } }
                     )
 
                     ArgusTab.SEARCH -> SearchTabContent(
@@ -863,6 +904,11 @@ fun HomeScreen(historyStore: WatchHistoryStore) {
                 onWeatherEnabledChange = {
                     weatherEnabled = it
                     PlayerPrefs.setWeatherEnabled(context, it)
+                },
+                bootAppPkg = bootAppPkg,
+                onBootAppChange = {
+                    bootAppPkg = it
+                    PlayerPrefs.setBootApp(context, it)
                 },
                 onOpenCalibration = {
                     showArgusSettings = false
@@ -1577,8 +1623,14 @@ private fun ContinueWatchingRail(
                             Text("RESUME", color = ArgusColors.AccentAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Text(entry.title, color = ArgusColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x28FFFFFF))) {
-                            Box(modifier = Modifier.fillMaxWidth(entry.progress.coerceIn(0.03f, 1f)).height(4.dp).clip(RoundedCornerShape(2.dp)).background(ArgusColors.AccentAmber))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.weight(1f).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x28FFFFFF))) {
+                                Box(modifier = Modifier.fillMaxWidth(entry.progress.coerceIn(0.03f, 1f)).height(4.dp).clip(RoundedCornerShape(2.dp)).background(ArgusColors.AccentAmber))
+                            }
+                            if (entry.durationMs > entry.positionMs && entry.durationMs > 0L) {
+                                val remMin = ((entry.durationMs - entry.positionMs) / 60_000L).coerceAtLeast(1L)
+                                Text("${remMin}m left", color = ArgusColors.TextMuted, fontSize = 9.5.sp)
+                            }
                         }
                     }
                 }
@@ -1801,6 +1853,8 @@ private fun ArgusSettingsModal(
     onGuestLockChange: (Boolean) -> Unit,
     weatherEnabled: Boolean,
     onWeatherEnabledChange: (Boolean) -> Unit,
+    bootAppPkg: String,
+    onBootAppChange: (String) -> Unit,
     onOpenCalibration: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -1881,7 +1935,7 @@ private fun ArgusSettingsModal(
             ) {
                 Column {
                     Text("ArgusTV Settings", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.5.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
+                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.6.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
                 }
                 Button(
                     onClick = onClose,
@@ -2058,6 +2112,23 @@ private fun ArgusSettingsModal(
 
                 item {
                     SettingsCycleRow(
+                        label = "Boot-to-App Shortcut",
+                        value = when (bootAppPkg) {
+                            "com.google.android.youtube.tv" -> "YouTube"
+                            "com.nuvio.tv" -> "NuvioTV"
+                            "org.videolan.vlc" -> "VLC"
+                            else -> "ArgusTV Home"
+                        },
+                        onStep = { dir ->
+                            val opts = listOf("", "com.google.android.youtube.tv", "com.nuvio.tv", "org.videolan.vlc")
+                            val next = (opts.indexOf(bootAppPkg).coerceAtLeast(0) + dir + opts.size) % opts.size
+                            onBootAppChange(opts[next])
+                        }
+                    )
+                }
+
+                item {
+                    SettingsCycleRow(
                         label = "Ambient Idle Timer",
                         value = when (ambientIdleMin) { 0 -> "Off"; 10 -> "10 min"; else -> "5 min" },
                         onStep = cycleAmbient
@@ -2217,6 +2288,122 @@ private fun SettingsCycleRow(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveTabContent(
+    channels: List<IptvChannel>,
+    favorites: Set<String>,
+    qrUrl: String,
+    onPlayChannel: (IptvChannel) -> Unit,
+    onToggleFavorite: (IptvChannel) -> Unit,
+    onOpenPhoneQr: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    var activeGroup by remember { mutableStateOf("All") }
+    val groups = remember(channels, favorites) {
+        val g = channels.map { it.group }.distinct().sorted()
+        buildList {
+            add("All")
+            if (favorites.isNotEmpty()) add("Favorites")
+            addAll(g.take(10))
+        }
+    }
+    val visible = remember(channels, favorites, activeGroup) {
+        when (activeGroup) {
+            "All" -> channels
+            "Favorites" -> channels.filter { it.url in favorites }
+            else -> channels.filter { it.group == activeGroup }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("Live TV (IPTV)", color = ArgusColors.TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                Text("${channels.size} channels · Load any .m3u playlist at $qrUrl", color = ArgusColors.TextSecondary, fontSize = 12.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onRefresh,
+                    colors = ButtonDefaults.colors(containerColor = Color(0x2EFFFFFF), contentColor = ArgusColors.TextPrimary),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Refresh", fontSize = 12.sp) }
+                Button(
+                    onClick = onOpenPhoneQr,
+                    colors = ButtonDefaults.colors(containerColor = ArgusColors.AccentAmber, contentColor = Color(0xFF0A0B0D)),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(8.dp))
+                ) { Text("Add Playlist", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+
+        if (channels.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0x16FFFFFF)).padding(24.dp)
+            ) {
+                Text(
+                    "No IPTV channels loaded yet. Open the Magic Phone Remote ($qrUrl) → Live TV / IPTV (.M3U) to paste a playlist URL or raw #EXTM3U text.",
+                    color = ArgusColors.TextSecondary,
+                    fontSize = 13.5.sp
+                )
+            }
+        } else {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(groups) { g ->
+                    val sel = g == activeGroup
+                    Button(
+                        onClick = { activeGroup = g },
+                        colors = ButtonDefaults.colors(
+                            containerColor = if (sel) ArgusColors.FocusWhite else Color(0x1EFFFFFF),
+                            contentColor = if (sel) Color(0xFF0A0B0D) else ArgusColors.TextSecondary
+                        ),
+                        shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                    ) { Text(g, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 48.dp)
+            ) {
+                items(visible, key = { "${it.name}_${it.url}" }) { ch ->
+                    val isFav = ch.url in favorites
+                    Card(
+                        onClick = { onPlayChannel(ch) },
+                        modifier = Modifier.fillMaxWidth().height(92.dp),
+                        shape = CardDefaults.shape(RoundedCornerShape(12.dp)),
+                        colors = CardDefaults.colors(containerColor = Color(0x1EFFFFFF), focusedContainerColor = Color(0x36FFFFFF)),
+                        border = CardDefaults.border(focusedBorder = Border(BorderStroke(2.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(12.dp)))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(12.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Text(ch.group.take(16), color = ArgusColors.AccentAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                Card(
+                                    onClick = { onToggleFavorite(ch) },
+                                    shape = CardDefaults.shape(RoundedCornerShape(4.dp)),
+                                    colors = CardDefaults.colors(containerColor = if (isFav) ArgusColors.AccentAmber else Color(0x22FFFFFF))
+                                ) {
+                                    Text(if (isFav) "★" else "☆", color = if (isFav) Color.Black else Color.White, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                                }
+                            }
+                            Text(ch.name, color = ArgusColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
             }
         }
     }

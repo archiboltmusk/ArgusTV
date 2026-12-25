@@ -135,6 +135,9 @@ class PlayerActivity : ComponentActivity() {
         }
         private val SUB_SIZES = floatArrayOf(18f, 22f, 28f)
         private val SUB_SIZE_LABELS = arrayOf("Small", "Medium", "Large")
+        private val SUB_COLORS = intArrayOf(Color.WHITE, Color.rgb(255, 224, 96), Color.rgb(120, 235, 255))
+        private val SUB_COLOR_LABELS = arrayOf("White", "Yellow", "Cyan")
+        private val SUB_BG_LABELS = arrayOf("Box", "Shadow", "None")
         val EQ_PRESET_LABELS = arrayOf("Flat", "Vocal", "Bass", "Cinema", "Night")
     }
 
@@ -179,6 +182,10 @@ class PlayerActivity : ComponentActivity() {
     private var speedIndex: Int = 1 // 1.0x
     private var aspectIndex: Int = 0 // Fit
     private var subSizeIndex: Int = 1 // Medium (22sp)
+    private var subColorIndex: Int = 0
+    private var subBgIndex: Int = 0
+    private var audioOffsetMs: Int = 0
+    private var autoNextCountdown: Int = 0
     private var isSeriesEpisode: Boolean = false
     private var mediaId: String = ""
     private var mediaType: String = "movie"
@@ -225,6 +232,19 @@ class PlayerActivity : ComponentActivity() {
         flashBadge.visibility = View.GONE
     }
 
+    private val autoNextTick: Runnable = object : Runnable {
+        override fun run() {
+            if (autoNextCountdown <= 0) {
+                setResult(RESULT_OK, Intent().putExtra(EXTRA_MEDIA_ID, mediaId).putExtra(EXTRA_MEDIA_TYPE, mediaType))
+                finish()
+                return
+            }
+            showFlash("Episode ended — Next in ${autoNextCountdown}s (Back to cancel)")
+            autoNextCountdown--
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
     private val progressTicker = object : Runnable {
         override fun run() {
             updateProgressUi()
@@ -242,6 +262,9 @@ class PlayerActivity : ComponentActivity() {
         historyStore = WatchHistoryStore(applicationContext)
         addonRepo = AddonRepo(applicationContext)
         subSizeIndex = PlayerPrefs.getSubSizeIndex(this).coerceIn(0, SUB_SIZES.lastIndex)
+        subColorIndex = PlayerPrefs.getSubColorIndex(this).coerceIn(0, SUB_COLORS.lastIndex)
+        subBgIndex = PlayerPrefs.getSubBgIndex(this).coerceIn(0, SUB_BG_LABELS.lastIndex)
+        audioOffsetMs = PlayerPrefs.getAudioOffsetMs(this)
         aspectIndex = PlayerPrefs.getAspectIndex(this).coerceIn(0, ASPECT_MODES.lastIndex)
         speedIndex = PlayerPrefs.getSpeedIndex(this).coerceIn(0, SPEED_STEPS.lastIndex)
         mediaTitle = intent.getStringExtra(EXTRA_TITLE) ?: "Movie"
@@ -291,17 +314,7 @@ class PlayerActivity : ComponentActivity() {
             isFocusable = false
             resizeMode = ASPECT_MODES[aspectIndex]
             subtitleView?.apply {
-                setStyle(
-                    CaptionStyleCompat(
-                        Color.WHITE,
-                        Color.argb(145, 0, 0, 0),
-                        Color.TRANSPARENT,
-                        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                        Color.BLACK,
-                        null
-                    )
-                )
-                setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, SUB_SIZES[subSizeIndex])
+                applySubtitleStyle()
             }
         }
         root.addView(playerView, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -367,7 +380,7 @@ class PlayerActivity : ComponentActivity() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(15_000)
-            .setUserAgent("ArgusTV/1.4.0")
+            .setUserAgent("ArgusTV/1.6.0")
 
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
@@ -410,7 +423,17 @@ class PlayerActivity : ComponentActivity() {
                                     handler.postDelayed(verifyRunnable, VERIFY_PLAY_MS)
                                 }
                             }
-                            Player.STATE_ENDED, Player.STATE_IDLE -> {
+                            Player.STATE_ENDED -> {
+                                bufferingSpinner.visibility = View.GONE
+                                handler.removeCallbacks(stallRunnable)
+                                updatePlayPauseLabel()
+                                if (isSeriesEpisode && PlayerPrefs.getAutoPlayNext(this@PlayerActivity)) {
+                                    autoNextCountdown = 8
+                                    handler.removeCallbacks(autoNextTick)
+                                    handler.post(autoNextTick)
+                                }
+                            }
+                            Player.STATE_IDLE -> {
                                 bufferingSpinner.visibility = View.GONE
                                 handler.removeCallbacks(stallRunnable)
                                 updatePlayPauseLabel()
@@ -641,6 +664,20 @@ class PlayerActivity : ComponentActivity() {
                     closePicker()
                 })
             }
+            entries.add("Sync Nudge: −150ms (BT Audio)" to {
+                audioOffsetMs = (audioOffsetMs - 150).coerceIn(-500, 500)
+                PlayerPrefs.setAudioOffsetMs(this, audioOffsetMs)
+                exo.seekTo((exo.currentPosition - 150L).coerceAtLeast(0L))
+                showFlash("Audio Sync ${audioOffsetMs}ms")
+                closePicker()
+            })
+            entries.add("Sync Nudge: +150ms (BT Audio)" to {
+                audioOffsetMs = (audioOffsetMs + 150).coerceIn(-500, 500)
+                PlayerPrefs.setAudioOffsetMs(this, audioOffsetMs)
+                exo.seekTo((exo.currentPosition + 150L).coerceAtMost(exo.duration.coerceAtLeast(0L)))
+                showFlash("Audio Sync +${audioOffsetMs}ms")
+                closePicker()
+            })
         }
 
         if (trackType == C.TRACK_TYPE_TEXT) {
@@ -649,11 +686,25 @@ class PlayerActivity : ComponentActivity() {
                 entries.add("${mark}Text Size: $label (${SUB_SIZES[idx].toInt()}sp)" to {
                     subSizeIndex = idx
                     PlayerPrefs.setSubSizeIndex(this, idx)
-                    playerView.subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, SUB_SIZES[idx])
+                    applySubtitleStyle()
                     showFlash("Subtitles: $label")
                     closePicker()
                 })
             }
+            entries.add("Color: ${SUB_COLOR_LABELS[subColorIndex]} (tap to cycle)" to {
+                subColorIndex = (subColorIndex + 1) % SUB_COLORS.size
+                PlayerPrefs.setSubColorIndex(this, subColorIndex)
+                applySubtitleStyle()
+                showFlash("Subtitle Color: ${SUB_COLOR_LABELS[subColorIndex]}")
+                closePicker()
+            })
+            entries.add("Style: ${SUB_BG_LABELS[subBgIndex]} (tap to cycle)" to {
+                subBgIndex = (subBgIndex + 1) % SUB_BG_LABELS.size
+                PlayerPrefs.setSubBgIndex(this, subBgIndex)
+                applySubtitleStyle()
+                showFlash("Subtitle Style: ${SUB_BG_LABELS[subBgIndex]}")
+                closePicker()
+            })
             entries.add("Off" to {
                 exo.trackSelectionParameters = exo.trackSelectionParameters
                     .buildUpon()
@@ -955,6 +1006,12 @@ class PlayerActivity : ComponentActivity() {
         val exo = player ?: return super.onKeyDown(keyCode, event)
 
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (autoNextCountdown > 0) {
+                autoNextCountdown = 0
+                handler.removeCallbacks(autoNextTick)
+                showFlash("Auto-Next cancelled")
+                return true
+            }
             return when {
                 pickerVisible -> {
                     closePicker()
@@ -1049,6 +1106,30 @@ class PlayerActivity : ComponentActivity() {
         val s = totalSec % 60L
         return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%d:%02d", m, s)
+    }
+
+    private fun applySubtitleStyle() {
+        val bgColor = when (subBgIndex) {
+            0 -> Color.argb(150, 0, 0, 0)
+            else -> Color.TRANSPARENT
+        }
+        val edgeType = when (subBgIndex) {
+            2 -> CaptionStyleCompat.EDGE_TYPE_NONE
+            else -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        }
+        playerView.subtitleView?.apply {
+            setStyle(
+                CaptionStyleCompat(
+                    SUB_COLORS[subColorIndex],
+                    bgColor,
+                    Color.TRANSPARENT,
+                    edgeType,
+                    Color.BLACK,
+                    null
+                )
+            )
+            setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, SUB_SIZES[subSizeIndex])
+        }
     }
 
     private fun applyLoudnessBoost(sessionId: Int) {

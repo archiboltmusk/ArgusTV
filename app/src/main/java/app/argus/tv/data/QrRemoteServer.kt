@@ -44,6 +44,9 @@ class QrRemoteServer(
     private val onConfigureJellyfin: (serverUrl: String, apiKey: String, userId: String) -> Unit = { _, _, _ -> },
     private val onLoginJellyfin: (serverUrl: String, username: String, password: String) -> Unit = { _, _, _ -> },
     private val onClearJellyfin: () -> Unit = {},
+    private val onSetIptvUrl: (String) -> Unit = {},
+    private val onSetIptvRaw: (String) -> Unit = {},
+    private val onClearIptv: () -> Unit = {},
     private val getLastCrash: () -> String = { "" },
     private val onClearCrash: () -> Unit = {},
     private val onAddAddon: (String) -> Unit,
@@ -169,6 +172,18 @@ class QrRemoteServer(
                 }
                 method == "POST" && path == "/api/jellyfin/clear" -> {
                     onClearJellyfin()
+                    writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
+                }
+                method == "POST" && path == "/api/iptv" -> {
+                    val obj = runCatching { JSONObject(body) }.getOrNull()
+                    val url = obj?.optString("url").orEmpty().trim()
+                    val raw = obj?.optString("raw").orEmpty().trim()
+                    if (raw.isNotBlank()) onSetIptvRaw(raw)
+                    else if (url.startsWith("http://") || url.startsWith("https://")) onSetIptvUrl(url)
+                    writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
+                }
+                method == "POST" && path == "/api/iptv/clear" -> {
+                    onClearIptv()
                     writeResponse(out, "200 OK", "application/json", """{"ok":true}""")
                 }
                 method == "GET" && path == "/api/crash" -> {
@@ -454,6 +469,20 @@ class QrRemoteServer(
 
               <div class="card">
                 <details>
+                  <summary>LIVE TV / IPTV (.M3U PLAYLIST)</summary>
+                  <div style="margin-top:10px;">
+                    <input id="m3uUrl" placeholder="Playlist .m3u / .m3u8 URL"/>
+                    <textarea id="m3uRaw" rows="3" placeholder="Or paste #EXTM3U content directly..."></textarea>
+                    <div class="grid3">
+                      <button onclick="send('/api/iptv',{url:v('m3uUrl'),raw:v('m3uRaw')},'Loading IPTV channels...')" style="grid-column:span 2;">Load Channels</button>
+                      <button class="sec" onclick="send('/api/iptv/clear',{},'IPTV cleared')">Clear</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              <div class="card">
+                <details>
                   <summary>LAN JELLYFIN / EMBY SERVER</summary>
                   <div style="margin-top:10px;">
                     <input id="jfUrl" placeholder="LAN server host:8096"/>
@@ -529,7 +558,7 @@ class QrRemoteServer(
                 let lastCrashText='';
                 async function checkCrash(){try{const r=await fetch('/api/crash');const d=await r.json();if(d.crash){lastCrashText=d.crash;document.getElementById('crashCard').style.display='block';}}catch(e){}}
                 function reportCrash(){const base=['https://','github.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Auto-Report] ArgusTV Crash');const body=encodeURIComponent('```\n'+lastCrashText.slice(0,2200)+'\n```');window.open(base+'?title='+title+'&body='+body,'_blank');}
-                function reportBug(){const base=['ht'+'tps://','git'+'hub.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Feedback] ArgusTV v1.5.0');window.open(base+'?title='+title,'_blank');}
+                function reportBug(){const base=['ht'+'tps://','git'+'hub.com','/archiboltmusk/ArgusTV/issues/new'].join('');const title=encodeURIComponent('[Feedback] ArgusTV v1.6.0');window.open(base+'?title='+title,'_blank');}
                 async function clearCrash(){await fetch('/api/crash/clear',{method:'POST'});document.getElementById('crashCard').style.display='none';}
                 checkCrash();
                 loadAddons();

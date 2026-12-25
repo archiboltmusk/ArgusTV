@@ -27,6 +27,9 @@ object PlayerPrefs {
     private const val KEY_WEATHER_CITY = "weather_city"
     private const val KEY_WEATHER_ENABLED = "weather_enabled"
     private const val KEY_BOOT_APP = "boot_app_package"
+    private const val KEY_SUB_COLOR = "sub_color_index"
+    private const val KEY_SUB_BG = "sub_bg_index"
+    private const val KEY_AUDIO_OFFSET_MS = "audio_offset_ms"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -136,5 +139,23 @@ object PlayerPrefs {
     fun getBootApp(context: Context): String = prefs(context).getString(KEY_BOOT_APP, "").orEmpty()
     fun setBootApp(context: Context, pkg: String) {
         prefs(context).edit().putString(KEY_BOOT_APP, pkg).apply()
+    }
+
+    /** 0=White, 1=Yellow, 2=Cyan */
+    fun getSubColorIndex(context: Context): Int = prefs(context).getInt(KEY_SUB_COLOR, 0).coerceIn(0, 2)
+    fun setSubColorIndex(context: Context, index: Int) {
+        prefs(context).edit().putInt(KEY_SUB_COLOR, index.coerceIn(0, 2)).apply()
+    }
+
+    /** 0=Box, 1=Shadow, 2=None */
+    fun getSubBgIndex(context: Context): Int = prefs(context).getInt(KEY_SUB_BG, 0).coerceIn(0, 2)
+    fun setSubBgIndex(context: Context, index: Int) {
+        prefs(context).edit().putInt(KEY_SUB_BG, index.coerceIn(0, 2)).apply()
+    }
+
+    /** Bluetooth lip-sync nudge reference (-500..+500 ms) */
+    fun getAudioOffsetMs(context: Context): Int = prefs(context).getInt(KEY_AUDIO_OFFSET_MS, 0).coerceIn(-500, 500)
+    fun setAudioOffsetMs(context: Context, ms: Int) {
+        prefs(context).edit().putInt(KEY_AUDIO_OFFSET_MS, ms.coerceIn(-500, 500)).apply()
     }
 }
