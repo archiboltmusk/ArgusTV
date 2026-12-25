@@ -68,8 +68,8 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 
 object ArgusColors {
-    val Canvas = Color(0xFF0A0B0D)
-    val Surface = Color(0xFF16181C)
+    val Canvas = Color(0xFF060709)
+    val Surface = Color(0xFF121418)
     val GlassBorder = Color(0x2EFFFFFF)
     val FocusWhite = Color(0xFFF3F3F3)
     val ImdbYellow = Color(0xFFF5C518)
@@ -280,36 +280,62 @@ fun ArgusImdbBadge(rating: String) {
 fun PosterCard(
     item: MediaItem,
     isTopTen: Boolean = false,
+    rank: Int = -1,
     onClick: () -> Unit,
     width: Dp = 136.dp,
     height: Dp = 204.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val ratingVal = item.imdbRating.toDoubleOrNull() ?: 0.0
+    val isTopRated = ratingVal >= 8.0
     Card(
         onClick = onClick,
         modifier = modifier
             .width(width)
             .height(height),
         shape = CardDefaults.shape(RoundedCornerShape(12.dp)),
-        scale = CardDefaults.scale(focusedScale = 1.07f),
+        scale = CardDefaults.scale(focusedScale = 1.08f),
         border = CardDefaults.border(
             border = Border(BorderStroke(0.5.dp, Color(0x1FFFFFFF)), shape = RoundedCornerShape(12.dp)),
-            focusedBorder = Border(BorderStroke(2.dp, ArgusColors.FocusWhite), shape = RoundedCornerShape(12.dp))
+            focusedBorder = Border(BorderStroke(2.5.dp, ArgusColors.AccentAmber), shape = RoundedCornerShape(12.dp))
         ),
         colors = CardDefaults.colors(containerColor = ArgusColors.Surface)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(item.mediumPosterUrl)
-                    .size(260, 390)
-                    .crossfade(160)
-                    .build(),
-                contentDescription = item.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
+            if (item.mediumPosterUrl.isNotBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(item.mediumPosterUrl)
+                        .size(260, 390)
+                        .crossfade(200)
+                        .build(),
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(Color(0xFF1F232D), Color(0xFF111319))
+                            )
+                        )
+                        .padding(12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = item.name,
+                        color = ArgusColors.AccentAmber,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -337,7 +363,18 @@ fun PosterCard(
                     )
                 }
             }
-            if (isTopTen) {
+            if (rank == 1) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(ArgusColors.TopTenOrange)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text("#1 TODAY", color = Color.White, fontSize = 7.5.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.4.sp)
+                }
+            } else if (isTopTen) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -350,6 +387,17 @@ fun PosterCard(
                         Text("TOP", color = Color.White, fontSize = 7.sp, fontWeight = FontWeight.ExtraBold, lineHeight = 8.sp)
                         Text("10", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black, lineHeight = 11.sp)
                     }
+                }
+            } else if (isTopRated) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xE6E8A95C))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text("★ ${item.imdbRating}", color = Color(0xFF0A0B0D), fontSize = 8.sp, fontWeight = FontWeight.ExtraBold)
                 }
             }
             Text(

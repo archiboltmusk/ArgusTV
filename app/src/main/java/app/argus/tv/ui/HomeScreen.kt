@@ -133,7 +133,10 @@ fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
     var trendingSeries by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var actionMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var sciFiMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var thrillerMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var familyMovies by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var movieMood by remember { mutableStateOf("Trending") }
+    var seriesMood by remember { mutableStateOf("Trending") }
     var jellyfinItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var localVideos by remember { mutableStateOf<List<LocalVideoItem>>(emptyList()) }
     var iptvChannels by remember { mutableStateOf<List<IptvChannel>>(emptyList()) }
@@ -469,6 +472,7 @@ fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
         isLoading = false
         launch { actionMovies = CinemetaRepo.getCatalogByGenre("movie", "Action") }
         launch { sciFiMovies = CinemetaRepo.getCatalogByGenre("movie", "Sci-Fi") }
+        launch { thrillerMovies = CinemetaRepo.getCatalogByGenre("movie", "Thriller") }
         launch { familyMovies = CinemetaRepo.getCatalogByGenre("movie", "Animation") }
         launch { localVideos = LocalMediaRepo.scanVideos() }
         launch { if (JellyfinRepo.getConfig(context).isConfigured) jellyfinItems = JellyfinRepo.fetchLibraryItems(context) }
@@ -494,6 +498,27 @@ fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
         PlayerPrefs.setSleepTimerMinutes(context, 0)
         showAmbient = true
         showToast("Sleep timer ended — goodnight")
+    }
+
+    LaunchedEffect(activeTab, popularMovies.size, trendingSeries.size) {
+        var idx = 0
+        while (true) {
+            delay(9_000L)
+            val idleMs = System.currentTimeMillis() - lastInteractionMs
+            val modalOpen = selectedItem != null || showQrModal || showArgusSettings || showAmbient || showCalibration
+            if (idleMs > 12_000L && !modalOpen) {
+                val pool = when (activeTab) {
+                    ArgusTab.HOME -> (popularMovies.take(3) + trendingSeries.take(2))
+                    ArgusTab.MOVIES -> popularMovies.take(5)
+                    ArgusTab.SERIES -> trendingSeries.take(5)
+                    else -> emptyList()
+                }
+                if (pool.size > 1) {
+                    idx = (idx + 1) % pool.size
+                    focusedHero = pool[idx]
+                }
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -663,6 +688,21 @@ fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
                         watchlist = watchlist,
                         apps = apps,
                         isLoading = isLoading,
+                        isHeroSaved = heroItem != null && watchlist.any { it.id == heroItem.id && it.type == heroItem.type },
+                        onHeroSave = { item ->
+                            scope.launch {
+                                val added = historyStore.toggleWatchlist(
+                                    WatchlistEntry(item.id, item.type, item.name, item.poster, item.year, item.imdbRating)
+                                )
+                                showToast(if (added) "Saved to List" else "Removed from List")
+                            }
+                        },
+                        onHeroTrailer = { item -> launchTrailer(context, item) },
+                        onSurpriseMe = {
+                            val pool = (popularMovies + actionMovies + sciFiMovies).filter { (it.imdbRating.toDoubleOrNull() ?: 0.0) >= 7.2 }
+                            val pick = pool.randomOrNull() ?: popularMovies.randomOrNull()
+                            if (pick != null) openDetail(pick)
+                        },
                         onFocusItem = { lastInteractionMs = System.currentTimeMillis(); focusedHero = it },
                         onOpenDetail = { lastInteractionMs = System.currentTimeMillis(); openDetail(it) },
                         onResume = { entry -> lastInteractionMs = System.currentTimeMillis(); launchPlayer(context, entry.title, entry.url, entry.positionMs) },
@@ -675,25 +715,80 @@ fun HomeScreen(historyStore: WatchHistoryStore, homeResetToken: Int = 0) {
                         onLaunchApp = { pkg -> lastInteractionMs = System.currentTimeMillis(); AppLauncherRepo.launch(context, pkg) }
                     )
 
-                    ArgusTab.MOVIES -> CatalogTabContent(
-                        heroItem = heroItem,
-                        sectionTitle = "Top 10 Movies Today",
-                        secondaryTitle = "Popular Movies",
-                        items = popularMovies,
-                        isLoading = isLoading,
-                        onFocusItem = { focusedHero = it },
-                        onOpenDetail = openDetail
-                    )
+                    ArgusTab.MOVIES -> {
+                        val filteredMovies = when (movieMood) {
+                            "Action" -> actionMovies.ifEmpty { popularMovies }
+                            "Sci-Fi" -> sciFiMovies.ifEmpty { popularMovies }
+                            "Thriller" -> thrillerMovies.ifEmpty { popularMovies }
+                            "Animation" -> familyMovies.ifEmpty { popularMovies }
+                            "Top Rated" -> popularMovies.sortedByDescending { it.imdbRating.toDoubleOrNull() ?: 0.0 }
+                            else -> popularMovies
+                        }
+                        CatalogTabContent(
+                            heroItem = heroItem,
+                            sectionTitle = if (movieMood == "Trending") "Top 10 Movies Today" else "$movieMood Picks",
+                            secondaryTitle = "More Cinema",
+                            items = filteredMovies,
+                            moods = listOf("Trending", "Action", "Sci-Fi", "Thriller", "Animation", "Top Rated"),
+                            activeMood = movieMood,
+                            onSelectMood = { movieMood = it },
+                            isLoading = isLoading,
+                            isHeroSaved = heroItem != null && watchlist.any { it.id == heroItem.id && it.type == heroItem.type },
+                            onHeroSave = { item ->
+                                scope.launch {
+                                    val added = historyStore.toggleWatchlist(
+                                        WatchlistEntry(item.id, item.type, item.name, item.poster, item.year, item.imdbRating)
+                                    )
+                                    showToast(if (added) "Saved to List" else "Removed from List")
+                                }
+                            },
+                            onHeroTrailer = { item -> launchTrailer(context, item) },
+                            onSurpriseMe = {
+                                val pick = filteredMovies.filter { (it.imdbRating.toDoubleOrNull() ?: 0.0) >= 7.0 }.randomOrNull() ?: filteredMovies.randomOrNull()
+                                if (pick != null) openDetail(pick)
+                            },
+                            onFocusItem = { lastInteractionMs = System.currentTimeMillis(); focusedHero = it },
+                            onOpenDetail = { lastInteractionMs = System.currentTimeMillis(); openDetail(it) }
+                        )
+                    }
 
-                    ArgusTab.SERIES -> CatalogTabContent(
-                        heroItem = heroItem,
-                        sectionTitle = "Top 10 Series Today",
-                        secondaryTitle = "Trending Series",
-                        items = trendingSeries,
-                        isLoading = isLoading,
-                        onFocusItem = { focusedHero = it },
-                        onOpenDetail = openDetail
-                    )
+                    ArgusTab.SERIES -> {
+                        val filteredSeries = when (seriesMood) {
+                            "Top Rated" -> trendingSeries.sortedByDescending { it.imdbRating.toDoubleOrNull() ?: 0.0 }
+                            "Short Binge" -> trendingSeries.filter {
+                                val mins = Regex("\\d+").find(it.runtime)?.value?.toIntOrNull() ?: 45
+                                mins <= 45
+                            }.ifEmpty { trendingSeries }
+                            "New" -> trendingSeries.filter { it.isNew }.ifEmpty { trendingSeries }
+                            else -> trendingSeries
+                        }
+                        CatalogTabContent(
+                            heroItem = heroItem,
+                            sectionTitle = if (seriesMood == "Trending") "Top 10 Series Today" else "$seriesMood Series",
+                            secondaryTitle = "Binge-Worthy Shows",
+                            items = filteredSeries,
+                            moods = listOf("Trending", "Top Rated", "Short Binge", "New"),
+                            activeMood = seriesMood,
+                            onSelectMood = { seriesMood = it },
+                            isLoading = isLoading,
+                            isHeroSaved = heroItem != null && watchlist.any { it.id == heroItem.id && it.type == heroItem.type },
+                            onHeroSave = { item ->
+                                scope.launch {
+                                    val added = historyStore.toggleWatchlist(
+                                        WatchlistEntry(item.id, item.type, item.name, item.poster, item.year, item.imdbRating)
+                                    )
+                                    showToast(if (added) "Saved to List" else "Removed from List")
+                                }
+                            },
+                            onHeroTrailer = { item -> launchTrailer(context, item) },
+                            onSurpriseMe = {
+                                val pick = filteredSeries.filter { (it.imdbRating.toDoubleOrNull() ?: 0.0) >= 7.5 }.randomOrNull() ?: filteredSeries.randomOrNull()
+                                if (pick != null) openDetail(pick)
+                            },
+                            onFocusItem = { lastInteractionMs = System.currentTimeMillis(); focusedHero = it },
+                            onOpenDetail = { lastInteractionMs = System.currentTimeMillis(); openDetail(it) }
+                        )
+                    }
 
                     ArgusTab.LIVE -> LiveTabContent(
                         channels = iptvChannels,
@@ -973,18 +1068,43 @@ private fun HomeTabContent(
     watchlist: List<WatchlistEntry>,
     apps: List<InstalledTvApp>,
     isLoading: Boolean,
+    isHeroSaved: Boolean = false,
+    onHeroSave: (MediaItem) -> Unit = {},
+    onHeroTrailer: (MediaItem) -> Unit = {},
+    onSurpriseMe: () -> Unit = {},
     onFocusItem: (MediaItem) -> Unit,
     onOpenDetail: (MediaItem) -> Unit,
     onResume: (LastWatched) -> Unit,
     onClearHistory: () -> Unit = {},
     onLaunchApp: (String) -> Unit
 ) {
+    val tonightsPick = remember(popularMovies, trendingSeries) {
+        (popularMovies.take(8) + trendingSeries.take(4))
+            .maxByOrNull { it.imdbRating.toDoubleOrNull() ?: 0.0 }
+    }
+    val allTimeFavorites = remember(popularMovies, trendingSeries) {
+        (popularMovies + trendingSeries)
+            .filter { (it.imdbRating.toDoubleOrNull() ?: 0.0) >= 8.0 }
+            .distinctBy { "${it.type}:${it.id}" }
+            .sortedByDescending { it.imdbRating.toDoubleOrNull() ?: 0.0 }
+            .take(14)
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 56.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 56.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp)
     ) {
-        item { HeroInfoBlock(heroItem = heroItem, isLoading = isLoading) }
+        item {
+            HeroInfoBlock(
+                heroItem = heroItem,
+                isLoading = isLoading,
+                isSaved = isHeroSaved,
+                onWatchNow = { heroItem?.let(onOpenDetail) },
+                onSave = { heroItem?.let(onHeroSave) },
+                onTrailer = { heroItem?.let(onHeroTrailer) },
+                onSurpriseMe = onSurpriseMe
+            )
+        }
         if (historyList.isNotEmpty()) {
             item {
                 ContinueWatchingRail(
@@ -1028,6 +1148,18 @@ private fun HomeTabContent(
                 }
             }
         }
+        if (tonightsPick != null && activeProfile != "Kids") {
+            item {
+                RailHeader(title = "Tonight's Pick", trailing = "Can't-miss")
+                Box(modifier = Modifier.padding(horizontal = 36.dp)) {
+                    LandscapeMediaCard(
+                        item = tonightsPick,
+                        onClick = { onOpenDetail(tonightsPick) },
+                        modifier = Modifier.width(380.dp).onFocusChanged { if (it.isFocused) onFocusItem(tonightsPick) }
+                    )
+                }
+            }
+        }
         item {
             RailHeader(title = "Popular Movies", trailing = if (popularMovies.isNotEmpty()) "${popularMovies.size} titles ›" else "")
             if (isLoading && popularMovies.isEmpty()) LoadingPosterRow()
@@ -1036,9 +1168,24 @@ private fun HomeTabContent(
                     PosterCard(
                         item = item,
                         isTopTen = idx < 10,
+                        rank = idx + 1,
                         onClick = { onOpenDetail(item) },
                         modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) }
                     )
+                }
+            }
+        }
+        if (allTimeFavorites.isNotEmpty() && activeProfile != "Kids") {
+            item {
+                RailHeader(title = "All-Time Favorites", trailing = "Rated 8.0+")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(horizontal = 36.dp)) {
+                    items(allTimeFavorites, key = { "fav_${it.type}_${it.id}" }) { item ->
+                        PosterCard(
+                            item = item,
+                            onClick = { onOpenDetail(item) },
+                            modifier = Modifier.onFocusChanged { if (it.isFocused) onFocusItem(item) }
+                        )
+                    }
                 }
             }
         }
@@ -1115,16 +1262,57 @@ private fun CatalogTabContent(
     sectionTitle: String,
     secondaryTitle: String,
     items: List<MediaItem>,
+    moods: List<String> = emptyList(),
+    activeMood: String = "Trending",
+    onSelectMood: (String) -> Unit = {},
     isLoading: Boolean,
+    isHeroSaved: Boolean = false,
+    onHeroSave: (MediaItem) -> Unit = {},
+    onHeroTrailer: (MediaItem) -> Unit = {},
+    onSurpriseMe: () -> Unit = {},
     onFocusItem: (MediaItem) -> Unit,
     onOpenDetail: (MediaItem) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 56.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+        contentPadding = PaddingValues(top = 6.dp, bottom = 56.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        item { HeroInfoBlock(heroItem = heroItem, isLoading = isLoading) }
+        item {
+            HeroInfoBlock(
+                heroItem = heroItem,
+                isLoading = isLoading,
+                isSaved = isHeroSaved,
+                onWatchNow = { heroItem?.let(onOpenDetail) },
+                onSave = { heroItem?.let(onHeroSave) },
+                onTrailer = { heroItem?.let(onHeroTrailer) },
+                onSurpriseMe = onSurpriseMe
+            )
+        }
+        if (moods.isNotEmpty()) {
+            item {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(horizontal = 36.dp)
+                ) {
+                    items(moods) { mood ->
+                        val selected = mood == activeMood
+                        Button(
+                            onClick = { onSelectMood(mood) },
+                            colors = ButtonDefaults.colors(
+                                containerColor = if (selected) ArgusColors.AccentAmber else Color(0x22FFFFFF),
+                                contentColor = if (selected) Color(0xFF0A0B0D) else ArgusColors.TextPrimary,
+                                focusedContainerColor = ArgusColors.FocusWhite,
+                                focusedContentColor = Color(0xFF0A0B0D)
+                            ),
+                            shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                        ) {
+                            Text(mood, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
         item {
             RailHeader(title = sectionTitle, trailing = "See all ›")
             if (isLoading && items.isEmpty()) LoadingPosterRow()
@@ -1576,16 +1764,39 @@ private fun AppsTabContent(
 }
 
 @Composable
-private fun HeroInfoBlock(heroItem: MediaItem?, isLoading: Boolean) {
+private fun HeroInfoBlock(
+    heroItem: MediaItem?,
+    isLoading: Boolean,
+    isSaved: Boolean = false,
+    onWatchNow: () -> Unit = {},
+    onSave: () -> Unit = {},
+    onTrailer: () -> Unit = {},
+    onSurpriseMe: () -> Unit = {}
+) {
+    val context = LocalContext.current
     Column(
-        modifier = Modifier.fillMaxWidth(0.58f).padding(start = 36.dp, top = 38.dp, bottom = 6.dp),
+        modifier = Modifier.fillMaxWidth(0.66f).padding(start = 36.dp, top = 26.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (heroItem == null) {
             Text(if (isLoading) "Loading Argus catalog…" else "Offline — open Apps below", color = ArgusColors.TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.Bold)
             Text("Standalone native TV experience — zero Mac required", color = ArgusColors.TextSecondary, fontSize = 13.5.sp)
         } else {
-            Text(heroItem.name, color = ArgusColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (heroItem.logoUrl.isNotBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(heroItem.logoUrl)
+                        .size(440, 120)
+                        .crossfade(220)
+                        .build(),
+                    contentDescription = heroItem.name,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.CenterStart,
+                    modifier = Modifier.height(54.dp).fillMaxWidth(0.68f)
+                )
+            } else {
+                Text(heroItem.name, color = ArgusColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ArgusImdbBadge(heroItem.imdbRating)
                 if (heroItem.year.isNotBlank()) Text(heroItem.year, color = ArgusColors.TextSecondary, fontSize = 12.5.sp)
@@ -1593,7 +1804,58 @@ private fun HeroInfoBlock(heroItem: MediaItem?, isLoading: Boolean) {
                 if (heroItem.genreLine.isNotBlank()) Text(heroItem.genreLine, color = ArgusColors.TextSecondary, fontSize = 12.5.sp, maxLines = 1)
             }
             if (heroItem.description.isNotBlank()) {
-                Text(heroItem.description, color = ArgusColors.TextPrimary.copy(alpha = 0.80f), fontSize = 13.5.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(heroItem.description, color = ArgusColors.TextPrimary.copy(alpha = 0.84f), fontSize = 13.5.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onWatchNow,
+                    colors = ButtonDefaults.colors(
+                        containerColor = ArgusColors.FocusWhite,
+                        contentColor = Color(0xFF060709),
+                        focusedContainerColor = ArgusColors.AccentAmber,
+                        focusedContentColor = Color(0xFF060709)
+                    ),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                ) {
+                    Text(if (heroItem.type == "series") "▶ Play Next" else "▶ Watch Now", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onSave,
+                    colors = ButtonDefaults.colors(
+                        containerColor = if (isSaved) ArgusColors.DirectGreen else Color(0x28FFFFFF),
+                        contentColor = if (isSaved) Color(0xFF06281C) else ArgusColors.TextPrimary,
+                        focusedContainerColor = ArgusColors.AccentAmber,
+                        focusedContentColor = Color(0xFF060709)
+                    ),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                ) {
+                    Text(if (isSaved) "✓ Saved" else "+ Save", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onTrailer,
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color(0x20FFFFFF),
+                        contentColor = ArgusColors.TextPrimary,
+                        focusedContainerColor = ArgusColors.FocusWhite,
+                        focusedContentColor = Color(0xFF060709)
+                    ),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                ) {
+                    Text("Trailer", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                Button(
+                    onClick = onSurpriseMe,
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color(0x20E8A95C),
+                        contentColor = ArgusColors.AccentAmber,
+                        focusedContainerColor = ArgusColors.AccentAmber,
+                        focusedContentColor = Color(0xFF060709)
+                    ),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp))
+                ) {
+                    Text("Surprise Me", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -1962,7 +2224,7 @@ private fun ArgusSettingsModal(
             ) {
                 Column {
                     Text("ArgusTV Settings", color = ArgusColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.6.1", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
+                    Text("D-pad ↑↓ navigate · ←→ or OK change · v1.7.0", color = ArgusColors.TextMuted, fontSize = 11.5.sp)
                 }
                 Button(
                     onClick = onClose,
